@@ -189,19 +189,15 @@ class SyntheticDataGenerator:
                 last_error = exc
         raise last_error
 
-    def _process_once(self, text=None, override_css_params=None, sfx=False, lang=None):
-        override_css_params = dict(override_css_params or {})
-        sfx = bool(sfx or override_css_params.get("sfx", False))
-
-        if lang is None:
+    def _resolve_lang(self, text=None, override_css_params=None, lang=None):
+        if lang is None and override_css_params:
             lang = override_css_params.get("lang", None)
         if lang is None and text is not None:
             lang = detect_lang(text)
-        lang = normalize_lang(lang)
+        return normalize_lang(lang)
 
-        if sfx:
-            return self.process_sfx(text=text, override_css_params=override_css_params, lang=lang)
-
+    def _build_dialogue_request(self, text=None, override_css_params=None, lang="ja"):
+        override_css_params = dict(override_css_params or {})
         for key, value in sample_hard_ink().items():
             override_css_params.setdefault(key, value)  # explicit caller settings win
 
@@ -225,9 +221,51 @@ class SyntheticDataGenerator:
             lines = [self.add_random_furigana(line, word_prob, vocab, font_path=font_path) for line in lines]
 
         override_css_params["_skip_tofu_check"] = True
-        img, params = self.renderer.render(lines, override_css_params)
+        return lines, text_gt, override_css_params
+
+    def _process_once(self, text=None, override_css_params=None, sfx=False, lang=None):
+        override_css_params = dict(override_css_params or {})
+        sfx = bool(sfx or override_css_params.get("sfx", False))
+        lang = self._resolve_lang(text, override_css_params, lang)
+
+        if sfx:
+            return self.process_sfx(text=text, override_css_params=override_css_params, lang=lang)
+
+        lines, text_gt, params_in = self._build_dialogue_request(
+            text=text, override_css_params=override_css_params, lang=lang
+        )
+        img, params = self.renderer.render(lines, params_in)
         params["lang"] = lang
         return img, text_gt, params
+
+    def render_layer(self, text=None, override_css_params=None, sfx=False, lang=None):
+        """Render a transparent BGRA text/SFX layer and its exact uint8 ink mask.
+
+        Returns ``(img_bgra, ink_mask_u8, text_gt, params)`` without compositing a
+        background crop or applying scan/JPEG degradation.
+        """
+        last_error = None
+        for _ in range(SAMPLE_ATTEMPTS):
+            try:
+                params_in = dict(override_css_params or {})
+                is_sfx = bool(sfx or params_in.get("sfx", False))
+                resolved_lang = self._resolve_lang(text, params_in, lang)
+                if is_sfx:
+                    lines, text_gt, req_params = self._build_sfx_request(
+                        text=text, override_css_params=params_in, lang=resolved_lang
+                    )
+                else:
+                    lines, text_gt, req_params = self._build_dialogue_request(
+                        text=text, override_css_params=params_in, lang=resolved_lang
+                    )
+                img_bgra, ink_mask, params = self.renderer.render_text(
+                    lines, req_params, return_ink_mask=True
+                )
+                params["lang"] = resolved_lang
+                return img_bgra, ink_mask, text_gt, params
+            except DegenerateSampleError as exc:
+                last_error = exc
+        raise last_error
 
     def _prepare_dialogue_lines(self, text, override_css_params, lang="ja"):
         if text is None:
@@ -419,7 +457,7 @@ class SyntheticDataGenerator:
         fonts, p = self.get_sfx_fonts(lang)
         return str(np.random.choice(fonts, p=p))
 
-    def process_sfx(self, text=None, override_css_params=None, lang="ja"):
+    def _build_sfx_request(self, text=None, override_css_params=None, lang="ja"):
         lang = normalize_lang(lang)
         explicit_keys = set((override_css_params or {}).keys())
         merged = Renderer.get_random_sfx_params(lang=lang)
@@ -496,8 +534,14 @@ class SyntheticDataGenerator:
         text_gt = "\n".join(lines)
 
         override_css_params["_skip_tofu_check"] = True
+        return lines, text_gt, override_css_params
+
+    def process_sfx(self, text=None, override_css_params=None, lang="ja"):
+        lines, text_gt, override_css_params = self._build_sfx_request(
+            text=text, override_css_params=override_css_params, lang=lang
+        )
         img, params = self.renderer.render(lines, override_css_params)
-        params["lang"] = lang
+        params["lang"] = normalize_lang(lang)
         return img, text_gt, params
 
     def get_random_sfx_text(self, vocab, font_path=None, lang="ja"):

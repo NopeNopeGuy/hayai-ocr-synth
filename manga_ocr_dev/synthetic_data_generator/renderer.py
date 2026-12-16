@@ -1064,8 +1064,13 @@ class Renderer:
             img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         return img, params
 
-    def render_text(self, lines, override_css_params=None):
-        """Render text on a transparent background and return as BGRA image."""
+    def render_text(self, lines, override_css_params=None, return_ink_mask=False):
+        """Render text on a transparent background and return as BGRA image.
+
+        When ``return_ink_mask=True``, returns ``(img_bgra, ink_mask_u8, params)``
+        where ``ink_mask_u8`` captures only glyph, stroke, double-outline, and
+        extrude ink alpha (excluding drop shadows and SFX speedline/burst decor).
+        """
         sfx_hint = bool((override_css_params or {}).get("sfx", False))
         lang_hint = str((override_css_params or {}).get("lang", "ja"))
         params = self.get_random_css_params(sfx=sfx_hint, lang=lang_hint)
@@ -1322,7 +1327,7 @@ class Renderer:
         base = Image.alpha_composite(base, main_layer)
 
         ink = None
-        if sfx:
+        if sfx or return_ink_mask:
             ink_alpha = main_layer.getchannel("A")
             if outer_layer is not None:
                 ink_alpha = ImageChops.lighter(ink_alpha, outer_layer.getchannel("A"))
@@ -1343,15 +1348,20 @@ class Renderer:
             if ink is not None:
                 ink = _shear_layer(ink, slant)
 
-        if ink is not None:
+        if sfx and ink is not None:
             a = ink.getchannel("A").point(lambda v: 255 if v > SFX_INK_ALPHA_THRESHOLD else 0)
             bbox = a.getbbox()
             if bbox is not None:
                 base = base.crop(bbox)
+                ink = ink.crop(bbox)
 
         img = np.array(base)
         img = img[:, :, [2, 1, 0, 3]]  # RGBA -> BGRA
-        return np.ascontiguousarray(img), params
+        img = np.ascontiguousarray(img)
+        if return_ink_mask:
+            ink_mask = np.ascontiguousarray(np.array(ink.getchannel("A"), dtype=np.uint8))
+            return img, ink_mask, params
+        return img, params
 
     def _attach_real_kana(self, ops, params, *, sfx=False, irregular=False):
         """Attach real-kana glyphs to eligible ops; return the bank or None.
@@ -1539,7 +1549,7 @@ class Renderer:
                         base = _graphemes(_strip_tags(tok[1]))
                         rt = _graphemes(_strip_tags(tok[2]))
                         block_w = sum(_advance(font, ch, letter_spacing_px) for ch in base)
-                        total_rt_w = sum(ruby_font.getlength(ch) for ch in rt)
+                        total_rt_w = sum(_advance(ruby_font, ch, 0) for ch in rt)
                         rx = x + (block_w - total_rt_w) / 2
                         for ch in base:
                             adv = _advance(font, ch, letter_spacing_px)
@@ -1556,7 +1566,7 @@ class Renderer:
                             )
                             x += adv
                         for ch in rt:
-                            adv = ruby_font.getlength(ch)
+                            adv = _advance(ruby_font, ch, 0)
                             ops.append(
                                 {
                                     "kind": "char",
@@ -1673,7 +1683,7 @@ class Renderer:
                         rt_len = len(rt) * ruby_size
                     else:
                         base_advs = [_advance(base_font, ch, sp) for ch in base]
-                        rt_len = sum(rt_font.getlength(ch) for ch in rt)
+                        rt_len = sum(_advance(rt_font, ch, 0) for ch in rt)
                     seg_len = sum(base_advs)
                     segments.append(("ruby", base, rt, base_advs, seg_len, rt_len))
                     total += seg_len
@@ -1810,7 +1820,7 @@ class Renderer:
                             )
                             x += adv
                         for ch in rt:
-                            adv = rt_font.getlength(ch)
+                            adv = _advance(rt_font, ch, 0)
                             ops.append(
                                 {
                                     "kind": "char",
@@ -2690,14 +2700,14 @@ def _advance(font, ch, letter_spacing_px):
         base = ch[:-1]
         try:
             w = font.getlength(base)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             w = 0
         if not w:
             w = font.size
         return w + round(font.size * 0.28) + letter_spacing_px
     try:
         w = font.getlength(ch)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         w = 0
     if not w:
         w = font.size
@@ -2735,21 +2745,21 @@ def _char_op_ex(ch, cx, cy, font, cell, angle, vertical, upright):
 
 
 def _safe_draw_text(draw, xy, text, **kwargs):
-    """Draw text, catching FreeType/Pillow 'array allocation size too large' stroke errors."""
+    """Draw text, catching FreeType/Pillow/libraqm layout and stroke allocation errors."""
     try:
         draw.text(xy, text, **kwargs)
-    except OSError:
+    except (OSError, RuntimeError):
         sw = kwargs.pop("stroke_width", None)
         kwargs.pop("stroke_fill", None)
         if sw and int(sw) > 1:
             try:
                 draw.text(xy, text, stroke_width=1, **kwargs)
                 return
-            except OSError:
+            except (OSError, RuntimeError):
                 pass
         try:
             draw.text(xy, text, **kwargs)
-        except OSError:
+        except (OSError, RuntimeError):
             pass
 
 
@@ -2928,7 +2938,7 @@ def _draw_tcy_tile(layer, text, cx, cy, font_path, font_size, fill, stroke_width
     font = _get_font(font_path, cell)
     try:
         width = font.getlength(text)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         width = 0
     if width and width > cell:
         shrunk = max(6, int(cell * cell / width))
