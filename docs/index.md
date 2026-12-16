@@ -60,7 +60,9 @@ tests/
   test_multilingual.py         # lang + per-lang generation
   test_real_kana.py            # offline real-kana pipeline + renderer hook
 synth_samples/generate.py      # 32 seeded showcase PNGs
+tools/                         # ad-hoc maintenance scripts (dataset sanity check, notebook builder, …)
 docs/                          # this documentation
+AGENTS.md                      # guidance for AI coding agents working in this repo
 ```
 
 ## Quick start

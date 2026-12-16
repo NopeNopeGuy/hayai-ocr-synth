@@ -28,6 +28,13 @@ Label==pixels suite; needs real `fonts.csv`/`vocab.csv`/backgrounds. Collected b
 - `test_sfx_is_diverse` (200 seeds, >150 uniques), `test_fonts_csv_has_no_tofu` (25 random fonts, `find_bad_glyphs`), `test_generated_text_is_drawable[sfx]` (60 seeds offset 1000, `is_drawable`), `test_renderer_refuses_tofu` (probe `"U+10FFFD U+E0FF"`, expects `MissingGlyphError`).
 - Failures point to stale `fonts.csv` → re-run `scan_fonts.py`.
 
+## Manual sanity checks (`tools/`)
+
+Not collected by pytest:
+
+- `tools/sanity_check_edgecases.py` (`python tools/sanity_check_edgecases.py`) — needs network + `huggingface_hub`/`transformers`/`datasets`. Checks parquet shard discovery for the `japanese_edgecases` split, tokenizer UNK/round-trip on dakuten probes, and token-length / NaFlex-patch / aspect-ratio stats. Config constants at the top (`MODEL_ID`, `DATASET_ID`, `MAX_SCAN`, …).
+- `tools/recheck_real_kana_jev.py` — re-scores the real-kana bank with MiniCPM-OCR-Jev (see [`real-kana.md`](real-kana.md)).
+
 ## Lint
 
 `ruff` (`line-length=120`, `indent-width=4`, `pyproject.toml:40-42`).

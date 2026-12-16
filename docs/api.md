@@ -30,9 +30,13 @@ img, params = r.render(["約束だよ", "必ず帰る"],
     override_css_params={"vertical": True, "font_size": 48, "stroke_size": 2})
 img_bgra, params = r.render_text(["水平線の向こう側"],
     override_css_params={"vertical": False, "shadow_size": 3})
+
+# Layer-only output with an exact ink mask (no background / scan degradation).
+img_bgra, ink_mask, text_gt, params = gen.render_layer("おはよう！", lang="ja")
+img_bgra, ink_mask, params = r.render_text(["ドン"], {"sfx": True}, return_ink_mask=True)
 ```
 
-`Renderer.render` returns BGR (color) or grayscale + `params`; `render_text` returns BGRA + `params`. `Generator.process` returns `(img, text_gt, params)` with GT captured before furigana.
+`Renderer.render` returns BGR (color) or grayscale + `params`; `render_text` returns BGRA + `params` (plus a `uint8` ink mask when `return_ink_mask=True`). `Generator.process` returns `(img, text_gt, params)` with GT captured before furigana; `Generator.render_layer` returns `(img_bgra, ink_mask, text_gt, params)` without compositing a background.
 
 ## `manga_ocr_dev.data` (`manga_ocr_dev/data/__init__.py:1-25`)
 
