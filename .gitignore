@@ -147,6 +147,7 @@ cython_debug/
 
 # Local-only datasets, models and scratch files (not part of the repo)
 /manga-ocr-charspot-small/
+/previews/
 /assets/handwriting/
 /assets/handwriting-classifier/
 /kanjivg_cache/
