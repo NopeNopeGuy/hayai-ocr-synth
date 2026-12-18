@@ -1,14 +1,21 @@
-"""Edge-case rendering helpers and targeted 100k synthetic generator.
+"""Edge-case rendering helpers, warps, scan artifacts, and targeted dataset generator.
 
 Covers:
-  1. Attached dakuten / handakuten on arbitrary kana (ん゛, ん\u3099, あ゛, お゛, ン゛, etc.)
-     positioned at the upper-right shoulder with unified stroke + fill and
-     font / thick-brush / G-pen visual styles.
-  2. Clean/hard flat-page multi-line paragraphs (white, paper bleed-through,
-     narration boxes, dark pages, down to ~10.5px effective font) using coherent
-     Japanese afterwords, novel blocks & dialogue to break OCR looping.
-  3. Hard colliding manga line-art backgrounds and raw 3-level manga scan crops.
-  4. Sharded HF Parquet generation (--edgecase-mode in modal/modal_app.py).
+  1. Attached dakuten / handakuten on arbitrary kana (ん゛, あ゛, ン゛, etc.)
+     positioned at the upper-right shoulder with unified stroke + fill.
+  2. Clean/hard flat-page multi-line paragraphs and dense 8-16 column vertical
+     blocks with vowel/exclamation elongation and shrinking trailing kana.
+  3. Hard geometric warps (perspective, page curl, barrel/pincushion, wave, tilt)
+     and non-glyph border artifacts (hatched spiky corners, frame lines, gutters).
+  4. Non-round speech bubble contours (shout, thought, whisper, tremble) and
+     translucent bubbles over busy manga line-art / halftone screentone.
+  5. Real-world print/scan/camera artifacts (moiré, fold crease, scanner dust,
+     ordered Bayer dithering, photocopy crush, chromatic aberration).
+  6. Targeted builders (clean_paragraph, dakuten, dense_block, warped, short,
+     whisper, shout, ruby, hard_scan) plus integration with edgecases_extra.py
+     (bouten, split bubbles, ink weight, narration bars, webtoon, steep rotate,
+     mixed script, back-page bleed, hard negatives, and anthology crops).
+  7. Sharded HF Parquet pipeline (run_edgecase_pipeline, used by modal/modal_app.py).
 """
 
 from __future__ import annotations
@@ -70,9 +77,7 @@ def split_graphemes_with_voicing(text: str) -> list[str]:
     """Attach combining marks AND standalone manga voicing marks (゛/゜/ﾞ/ﾟ) onto kana."""
     clusters: list[str] = []
     for ch in text:
-        if clusters and unicodedata.category(ch).startswith("M"):
-            clusters[-1] += ch
-        elif clusters and ch in VOICING_MARKS and len(clusters[-1]) == 1 and is_voicable_kana(clusters[-1]):
+        if clusters and unicodedata.category(ch).startswith("M") or clusters and ch in VOICING_MARKS and len(clusters[-1]) == 1 and is_voicable_kana(clusters[-1]):
             clusters[-1] += ch
         else:
             clusters.append(ch)
@@ -1730,6 +1735,7 @@ def load_ja_corpora(
 ) -> tuple[list[list[str]], list[str], list[str], list[str]]:
     """Return (paragraph_blocks, real_dakuten, real_voiced, real_exclam) harvested from novels & dialogue."""
     import json
+
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -2999,7 +3005,8 @@ def _make_preview_png(records: list[dict], out_path: Path) -> bytes | None:
 
 
 def _write_hf_parquet_shard(rows: list[dict], shard_path: Path) -> None:
-    from datasets import Dataset, Features, Image as HFImage, Value
+    from datasets import Dataset, Features, Value
+    from datasets import Image as HFImage
 
     features = Features({
         "image": HFImage(decode=False),
@@ -3051,6 +3058,7 @@ def run_edgecase_pipeline(
     run_script_fn=None,
 ) -> dict:
     import multiprocessing as mp
+
     import pyarrow.parquet as pq
     from huggingface_hub import HfApi
     from tqdm import tqdm

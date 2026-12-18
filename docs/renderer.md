@@ -1,41 +1,47 @@
-# Renderer (`manga_ocr_dev/synthetic_data_generator/renderer.py`, 2861 lines)
+# Renderer (`manga_ocr_dev/synthetic_data_generator/renderer.py`)
 
-Pure-Pillow replacement for the legacy headless-Chrome (`html2image`) screenshotting pipeline. Renders BGRA/BGR `uint8` numpy arrays (BGR channel order, like `cv2.imread(..., IMREAD_UNCHANGED)`). Module docstring `renderer.py:1-68` is the design rationale.
+Pure Pillow + OpenCV + NumPy rendering engine — zero browser, zero temp files, zero subprocesses, zero Albumentations dependency. Images are `uint8` numpy arrays in OpenCV order: **BGR** (or 2D grayscale) for `render()`, **BGRA** for `render_text()` / `render_layer()`.
 
 ## Public API
 
-- `get_default_background_df()` (`renderer.py:89-97`) — AnimeText dir preferred, Manga109-s fallback.
-- `class Renderer(background_df=None)` — `max_size=600`; defaults to `get_default_background_df()`. Bounded LRU font cache (48 faces) via `_get_font()`.
-- `Renderer.render(lines, override_css_params=None) -> (img, params)` — full pipeline: `render_text` → `render_background` (bubble or art) → truncation → foreground occluders → `apply_hard_warps_bgr` (optional `spiky_border`, `frame_border`, `block_rotate`, `warp_curve`, `perspective`, `gutter_shadow`, `motion_blur`) → `cv2.resize` (`max_size`, default 600) → grayscale conversion (for non-color crops) → scan/degrade. Returns 3-ch BGR if `_params_are_color(params)` else grayscale. Records applied warps in `params["applied_warps"]`.
-- `Renderer.render_text(lines, override_css_params=None, return_ink_mask=False) -> (img_bgra, params)` (or `(img_bgra, ink_mask_u8, params)` when `return_ink_mask=True`) — transparent BGRA text layer. Dispatches `sfx → _layout_sfx`, `irregular → _layout_irregular`, else `_layout_uniform`. Applies shadow/glow, hollow, extrude, double-outline, gradient/stripe, distress, faint, slant/block-rotate, SFX tight crop. The optional `ink_mask_u8` is the alpha of glyph, stroke, double-outline and extrude ink only (drop shadows and SFX speedline/burst decor excluded); in SFX mode it is cropped together with the image, so mask and layer stay pixel-aligned.
-- `Renderer.get_random_css_params(sfx=False, lang="ja") -> dict` — dialogue sampling: `font_size 26–56`, `vertical` per `DIALOGUE_VERTICAL_PROB`, `line_height 0.22–0.62`, `text_color`/`stroke`/`shadow`/`none`, `irregular` (`IRREGULAR_PROB=0.18`), `slant`, `hollow/distress/faint/extrude`, multicolor.
-- `Renderer.get_random_sfx_params(lang="ja") -> dict` — SFX sampling: `font_size 38–190`, `vertical` per `SFX_VERTICAL_PROB`, `stroke_size` capped by `SFX_STROKE_FRAC=0.05`, `sfx_curve/curve_amp/curve_sign/persp/rotate/char_scale/wobble/aspect/speedlines/burst/double_outline/block_rotate`, hard inks.
-- `Renderer.render_background(img, draw_bubble=None, tight=False, return_ink_box=False)` — `draw_bubble` defaults `p≈0.7` (forced `False` if `tight`); bubble fill via `_sample_bubble_fill` + `rounded_rectangle` + `ElasticTransform` blend; non-bubble via `_make_background`.
-- Helpers: `crop_by_alpha(img, margin)`, `blend(img, background)`, `rounded_rectangle(...)`.
+- `get_default_background_df()` — prefers `BACKGROUND_ANIMETEXT_DIR`, falls back to `BACKGROUND_DIR`, then creates a safe white dummy background if none exist.
+- `class Renderer(background_df=None, kana_bank=None, real_kana=False, real_kana_prob=None)` — `max_size=600`. Uses bounded LRU caches for fonts (`_FONT_CACHE_MAX=256`), backgrounds (`_BG_IMAGE_CACHE_MAX=512`), and rasterized glyph masks (`_GLYPH_MASK_CACHE_MAX=8192`).
+- `Renderer.render(lines, override_css_params=None) -> (img, params)` — full pipeline:
+  1. `render_text` (layout, color/WCAG outline, shadows/extrude/hollow/distress/faint, optional `bouten` decor outside `ink_mask`, slant/block-rotate)
+  2. `render_background` (clean flat page, manga art, or `round`/`shout`/`thought`/`whisper`/`tremble` speech bubble with optional `bubble_alpha` translucency)
+  3. Optional truncation & foreground occluders
+  4. `apply_hard_warps_bgr` (border framing, `spiky_border`, `block_rotate`, `warp_curve`, `perspective`, `gutter_shadow`, `motion_blur`, scan artifacts, `narration_bar`, `split_bubble`, `backpage_bleed`, `ink_weight`, `edge_bleed`, `chroma_bleed`) — records applied ops in `params["applied_warps"]`
+  5. Downscale to `max_size` (`cv2.resize(..., INTER_AREA)`) + degenerate-crop quality gate
+  6. Grayscale conversion for non-color crops (before scan/degrade for 3× fewer channels)
+  7. Scan & JPEG degradation (`degrade_clean_page_bgr`, `degrade_raw_manga_crop_bgr`, or `_scan_model_bgr` + `_degrade_bgr`)
+- `Renderer.render_text(lines, override_css_params=None, return_ink_mask=False)` — returns `(img_bgra, params)` or `(img_bgra, ink_mask_u8, params)`. `ink_mask_u8` captures only glyph, stroke, double-outline, and extrude ink (never shadows, speedlines, bursts, or bouten decor).
+- `Renderer.get_random_css_params(sfx=False, lang="ja")` — dialogue defaults: `font_size 26–56`, `line_height 0.22–0.62`, `COLOR_PROB=0.08`, `IRREGULAR_PROB=0.18`, `SLANT_PROB=0.12`, `STROKE_PROB=0.18`, `SHADOW_PROB=0.08`, `MULTICOLOR_PROB=0.03`.
+- `Renderer.get_random_sfx_params(lang="ja")` — SFX defaults: `font_size 54–180`, 9 curve modes (`straight`, `arc`, `diagonal`, `wave`, `hill`, `bounce`, `steep`, `zigzag`, `circle`), per-glyph perspective (`SFX_PERSP_RANGE=(0.04, 0.18)`), thick strokes capped by `SFX_STROKE_FRAC=0.05`, speedlines/burst/double-outline, `SFX_COLOR_PROB=0.28`, `SFX_MULTICOLOR_PROB=0.4`.
+- `Renderer.render_background(img, ...)` — supports `draw_bubble`, `tight`, `clean_bg`, `clean_bg_color`, `clean_margin`, `clean_box_border`, `clean_bleedthrough`, `hard_manga_bg`, `no_invert`, `bubble_style`, `bubble_alpha`, `return_ink_box`, `return_info`.
+- Helpers: `crop_by_alpha(img, margin)` (`cv2.boundingRect`), `blend(img, background)` (OpenCV `multiply`/`add`), `_elastic_warp_bgra(img, alpha, sigma)`, `rounded_rectangle(...)`.
 
 ## Layout modes
 
-1. **Uniform** (`_layout_uniform`) — every line same size on a regular grid. Supports ruby `<ruby>漢字<rt>かんじ</rt></ruby>` (`RUBY_SCALE=0.45`, `RUBY_GAP=6`) and tate-chū-yoko `<span style="text-combine-upright: all">12</span>`, parsed by `_parse_line` → `[("text",str)|("ruby",base,rt)|("tcy",str)]`. Markup stripped for GT by `_strip_tags`.
-2. **Irregular** (`_layout_irregular`) — hand-lettered crops: per-line font size (`LINE_SCALE_RANGE=(0.6,1.55)`), start offset (`LINE_SHIFT_EM=1.5`), per-char emphasis (`CHAR_SCALE_RANGE`, `CHAR_JITTER_PROB=0.55`), baseline wobble (`WOBBLE_EM=0.09`), tilt (`ROTATE_DEG=7.0`), shrunken small kana (`SMALL_KANA`, scale 0.55–0.8, floor `MIN_CHAR_SIZE=8`).
-3. **SFX** (`_layout_sfx`) — huge type on 8+ baselines (`arc/wave/diagonal/straight/zigzag/bounce/hill/steep/circle`), per-glyph size/tilt, true per-glyph perspective (`_draw_perspective_char`), thick strokes + double edges, radiating `speedlines` / `parallel` lines + `burst` balloons. Decor is never in GT — only font glyphs (incl. `♡♥★` when in the string). Vertical SFX: first label line is the rightmost column.
+1. **Uniform** (`_layout_uniform`) — regular grid supporting `<ruby>漢字<rt>かんじ</rt></ruby>` (`RUBY_SCALE=0.45`, `RUBY_GAP=6`), `tate-chu-yoko` (`<span style="text-combine-upright: all">12</span>`), `text_align`, and optional `dialogue_wave`.
+2. **Irregular** (`_layout_irregular`) — hand-lettered crops with per-line font size (`LINE_SCALE_RANGE=(0.6, 1.55)`), staggered starts (`LINE_SHIFT_EM=1.5`), per-char scale jitter (`CHAR_SCALE_RANGE=(0.65, 1.6)`), baseline wobble (`WOBBLE_EM=0.09`), tilt (`ROTATE_DEG=7.0`), shrunken `SMALL_KANA`, optional `taper_end_prob` (shrinking trailing kana/vowels/exclamations), and optional `dialogue_wave`.
+3. **SFX** (`_layout_sfx`) — 9 curve baselines, per-glyph scale/tilt/aspect/perspective (`_draw_perspective_char`), thick strokes, double outlines, radial/parallel speedlines, and burst balloons.
 
-Reading order guarantee (tested in `test_generator_accuracy.py`): vertical-rl first line rightmost, horizontal first line topmost.
+Reading order: `vertical-rl` places the first line in the rightmost column; horizontal places the first line at the top.
 
 ## Color & legibility
 
-Palette sampled by `_sample_text_color(sfx)` / `_sample_text_colors(n)` (`COLOR_PROB`, `SFX_COLOR_PROB`): red, hot pink (heavy), orange, yellow, green, lime, cyan, blue, purple, magenta, brown, light pink. Modes (`_sample_color_mode`, `MULTICOLOR_PROB`): `solid`, `per_line`, `per_char`. Chromatic outputs return BGR; black/white stay grayscale.
+- Programmatic WCAG luminance/contrast checks (`_relative_luminance`, `_contrast_ratio`, `_needs_dark_outline`, `_ensure_legible_outline`, `_assign_op_colors`).
+- Explicit caller `stroke_color` is always honoured even when `hollow=True`.
+- Chromatic outputs return 3-channel BGR; neutral black/white outputs return 2D grayscale.
 
-Legibility is programmatic (WCAG): `_relative_luminance` / `_contrast_ratio` + `_ensure_legible_outline` + per-glyph `_assign_op_colors` give light fills a dark outline and vice versa. Helpers: `_needs_dark_outline`, `_desaturate_rgba`, `_maybe_mute_fill`, `_normalize_color`, `_is_chromatic_color`.
+## Performance notes
 
-Force: `{"text_color": "pink"}` (hex `"#ff5090"` ok), mixed `{"text_color":"red","color_mode":"per_char","text_colors":[...]}`, grayscale `{"text_color":"black","color_mode":"solid"}`.
+Measured steady-state CPU timings (warm cache, single thread):
+- 3-column dialogue bubble: ~30 ms/img
+- 13-column clean paragraph: ~26 ms/img
+- 13-column dense bubble: ~67 ms/img
+- 13-column dense bubble + perspective/curl/spiky/frame/shadow/blur: ~75 ms/img
 
-## Background / bubble / degradation
+Key optimizations: LRU `getmask2` + `draw.bitmap` glyph cache (pixel-exact with `draw.text`), OpenCV `blend()` / `crop_by_alpha()` / `_adjust_background()` / `_elastic_warp_bgra()` / `_shear_layer()`, 1D-broadcasted `_decorate_background()` / `_screentone()` / `_hatch_overlay()`, algebraic ink-only `_text_visibility()` (2×2 strided on large crops), capped bubble padding `m0`, voicing-mark short-circuit, and pre-degrade grayscale conversion for non-color crops.
 
-- `_load_background(h,w)`, `_make_background`, `_adjust_background` (tone-match ink luminance), `_decorate_background` (screentones), `_sample_bubble_fill`, `_colorize_background`, `_hatch_overlay`.
-- Truncation `_truncate_bgr` (`TRUNC_FRAC_RANGE`), occluders `_draw_foreground_occluders_bgr`, ink realism `_ink_realism` / `_apply_ink_modulation` / `_distress_rgba` / `_smooth_field`, scan/capture `_scan_model_bgr` + `_degrade_bgr` (JPEG, blur, tilt, noise), `_blur_rgba_premultiplied`, `_sweep_layer`, `_scale_layer_alpha`, `_shear_layer(slant_deg)`, `_ink_edge/_ink_mean_bgr/_ink_is_chromatic_bgra/_low_contrast_frac`, `_screentone`, `_draw_speedlines_layer/_draw_parallel_speedlines_layer/_draw_burst_layer`, `_draw_rotated/tilted/perspective_char`, `_draw_tcy_tile`, `_char_op/_char_op_ex/_advance`, `_execute_ops`.
-- Hard warps & dense multi-column edge cases (`edgecases.py`): `warp_perspective_bgr` (`keystone`/`tilt`/`trapezoid`/`extreme`), `warp_curved_bgr` (`curl_x`/`curl_y`/`barrel`/`pincushion`/`wave`), `rotate_crop_bgr`, `draw_spiky_bubble_edge_bgr` (non-glyph hatched bubble corners outside `ink_box`), `draw_frame_border_bgr`, `draw_panel_gutter_bgr`, `apply_gutter_shadow_bgr`, `apply_motion_blur_bgr`, `apply_hard_warps_bgr`, and `build_dense_block_sample` (8–16 tightly packed vertical columns with organic vowel/exclamation elongation, optional `taper_end_prob` trailing kana shrink, and perspective/curl warps).
-- Bubble shapes, trembling dialogue & scan artifacts (`edgecases.py`, `renderer.py`): `bubble_style` (`round`/`shout`/`thought`/`whisper`/`tremble`) via `draw_bubble_shape_bgra` (non-round styles keep contours in frame), translucent `bubble_alpha` (`0.62–1.0`) over artwork, `dialogue_wave` trembling baseline (`_layout_uniform` + `_layout_irregular`), `apply_moire_bgr`, `apply_fold_crease_bgr`, `apply_dust_and_scratches_bgr`, `apply_ordered_dither_bgr`, `apply_photocopy_threshold_bgr`, `apply_chromatic_aberration_bgr`, and `apply_scan_edgecase_artifacts_bgr`. New builders: `build_short_utterance_sample`, `build_whisper_thought_sample`, `build_shout_burst_sample`, `build_ruby_dialogue_sample` (strictly plain GT, raw-scan downscale disabled for ruby), and `build_hard_scan_sample`.
-- Extended edge cases, hard negatives & anthology crops (`edgecases_extra.py`): non-glyph `bouten` (`傍点`) aligned to glyph ops (strictly outside `ink_mask` & GT), `split_bubble`, `edge_bleed`, `ink_weight` (`bleed`/`thin`), `narration_bar` (`underline`/`double_rule`/inverted), pastel `webtoon` + `chroma_bleed`, `steep_rotate` (±20–45°/±90°/180°), `mixed_script` (TCY + dates/prices/Vol./No./P., plain GT), `backpage_bleed`, `build_hard_negative_sample` (`transcription == ""`: barcode, QR, empty bubble, screentone/hair, dotted leader grid, panel gutter noise, blank burst), and `build_anthology_crop_sample` (`cover`, `toc`, `ad`, `chapter_title`, `character_guide`, `afterword`, `colophon`, `preview`). `run_edgecase_pipeline` mixes all of them in `all` mode and supports each mode individually.
-- Hot-path optimizations (pure Pillow + OpenCV + NumPy, no Albumentations): LRU glyph mask cache via `font.getmask2` + `draw.bitmap`, fast OpenCV `blend()` / `crop_by_alpha()` / `_adjust_background()` / `_elastic_warp_bgra()` / `_shear_layer()`, 1D-broadcasted `_decorate_background()` / `_screentone()` / `_hatch_overlay()`, algebraic ink-only `_text_visibility()`, and pre-degrade grayscale conversion for non-color crops.
-
-`BODY_MARGIN=20`, `MIN_PAD=4` prevent stroke/blur clipping.
+See [`edgecases.md`](edgecases.md) for all edge-case modes, warps, bubble styles, scan artifacts, hard negatives, and anthology crops.

@@ -1,17 +1,17 @@
-"""Fast Pillow-based text renderer for synthetic manga OCR data.
+"""Fast Pillow + OpenCV text renderer for synthetic manga OCR data.
 
-Renders text layouts (vertical/horizontal text, furigana/ruby, tate-chu-yoko,
-stroke/shadow styles) directly with Pillow, with no browser, no temp files
-and no subprocesses.
+Renders vertical/horizontal dialogue, furigana/ruby, tate-chu-yoko, hand-lettered
+irregular layouts, SFX, non-round speech bubbles, hard geometric warps, and scan
+artifacts with no browser, no temp files, and no subprocesses.
 
 Public API::
 
-    Renderer().render(lines, override_css_params) -> (img_bgra, params)
+    Renderer().render(lines, override_css_params) -> (img, params)
+    Renderer().render_text(lines, override_css_params, return_ink_mask=False)
 """
 
 from __future__ import annotations
 
-from collections import OrderedDict
 import ctypes
 import gc
 import logging
@@ -19,7 +19,7 @@ import math
 import os
 import re
 import threading
-import unicodedata
+from collections import OrderedDict
 from pathlib import Path
 
 import cv2
@@ -98,6 +98,7 @@ def get_default_background_df():
 
     # Safe fallback dummy background so generator and renderer can still be used for testing
     import tempfile
+
     from PIL import Image
 
     tmp_bg_dir = Path(tempfile.gettempdir()) / "dummy_background"
@@ -759,7 +760,7 @@ def _apply_ink_modulation(main_layer, mode):
         if np.random.rand() < 0.5:
             pat = (np.sin((xx + yy * 0.4) * 2 * np.pi / float(np.random.uniform(4, 9))) > 0).astype(np.float32)
         else:
-            pat = ((_screentone(arr.shape[0], arr.shape[1]) > 0.35)).astype(np.float32)
+            pat = (_screentone(arr.shape[0], arr.shape[1]) > 0.35).astype(np.float32)
         dim = (1.0 - float(np.random.uniform(0.35, 0.6)) * pat).astype(np.float32)
         for c in range(3):
             ch = arr[:, :, c].astype(np.float32)
@@ -860,7 +861,7 @@ def _sweep_layer(layer, dx, dy):
     h, w = arr.shape[:2]
     n = max(abs(int(dx)), abs(int(dy)), 1)
     out = np.zeros_like(arr)
-    for k in range(0, n + 1):
+    for k in range(n + 1):
         sx, sy = int(round(dx * k / n)), int(round(dy * k / n))
         ys0, ys1 = max(0, sy), min(h, h + sy)
         xs0, xs1 = max(0, sx), min(w, w + sx)

@@ -38,6 +38,8 @@ img_bgra, ink_mask, params = r.render_text(["ドン"], {"sfx": True}, return_ink
 
 `Renderer.render` returns BGR (color) or grayscale + `params`; `render_text` returns BGRA + `params` (plus a `uint8` ink mask when `return_ink_mask=True`). `Generator.process` returns `(img, text_gt, params)` with GT captured before furigana; `Generator.render_layer` returns `(img_bgra, ink_mask, text_gt, params)` without compositing a background.
 
+Edge-case, hard-negative, and anthology builders live in `manga_ocr_dev.synthetic_data_generator.edgecases` and `manga_ocr_dev.synthetic_data_generator.edgecases_extra` — see [`edgecases.md`](edgecases.md).
+
 ## `manga_ocr_dev.data` (`manga_ocr_dev/data/__init__.py:1-25`)
 
 ```python

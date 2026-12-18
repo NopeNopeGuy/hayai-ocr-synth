@@ -14,8 +14,8 @@ font auditing, and an optional real handwritten-kana bank.
 
 ```
 manga_ocr_dev/
-  synthetic_data_generator/   # renderer.py (Pillow), generator.py, run_generate.py,
-                              # sfx_text.py, lang.py, utils.py, scan_fonts.py, ...
+  synthetic_data_generator/   # renderer.py (Pillow+OpenCV), edgecases.py, edgecases_extra.py,
+                              # generator.py, run_generate.py, sfx_text.py, lang.py, utils.py, ...
   data/                       # corpus cleaning/packaging + background crops
   real_kana/                  # optional real handwritten-kana bank pipeline
 tests/                        # pytest suite
@@ -49,7 +49,8 @@ python -m manga_ocr_dev.synthetic_data_generator.run_generate --help
 
 - **Ground truth == drawn glyphs.** Capture GT *before* furigana markup is added.
   Only font-rendered glyphs (including `♡♥★` when they are in the string) are labeled;
-  decor (speedlines, bursts, shadows, background) never is.
+  decor (bouten, speedlines, bursts, shadows, spiky borders, gutters, back-page bands)
+  never is. Hard negatives emit `""`.
 - **Never truncate labels.** Filter samples instead. Raise `MissingGlyphError` rather
   than drawing tofu.
 - **Three tofu layers:** `fonts.csv` bitmap (`FontMap`), live `fontTools` cmap, and
@@ -58,7 +59,7 @@ python -m manga_ocr_dev.synthetic_data_generator.run_generate --help
   layouts are seeded.
 - **No hardcoded text** in the renderer or generator - text comes from the corpus or
   the procedural samplers.
-- **Pure Pillow rendering.** Do not reintroduce a browser/HTML dependency.
+- **Pure Pillow + OpenCV rendering.** Do not reintroduce a browser/HTML or Albumentations dependency.
 - Images are `uint8` numpy arrays in OpenCV order: **BGR** for `render`, **BGRA** for
   `render_text` / `render_layer`.
 - **Language handling** goes through `lang.py` (`ja`, `ko`, `zh`, `en`); keep per-language
