@@ -9,6 +9,8 @@ Public API::
     Renderer().render(lines, override_css_params) -> (img_bgra, params)
 """
 
+from __future__ import annotations
+
 from collections import OrderedDict
 import ctypes
 import gc
@@ -1327,11 +1329,12 @@ class Renderer:
                 shadow_layer = _scale_layer_alpha(shadow_layer, faint_k)
             base = Image.alpha_composite(base, shadow_layer)
 
+        explicit_stroke_color = bool(override_css_params and "stroke_color" in override_css_params)
         hollow = bool(params.get("hollow", False))
         if hollow:
             if stroke_size <= 0:
                 stroke_size = 2
-            if stroke_rgba[:3] == (255, 255, 255) and text_rgba[:3] != (255, 255, 255):
+            if not explicit_stroke_color and stroke_rgba[:3] == (255, 255, 255) and text_rgba[:3] != (255, 255, 255):
                 stroke_rgba = text_rgba
         ink_texture = str(params.get("ink_texture", "solid"))
 

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import os
 import shlex
@@ -33,7 +35,6 @@ image = (
         "tqdm",
         "pillow",
         "pandas",
-        "albumentations",
     )
     .run_commands("git lfs install")
 )
@@ -49,7 +50,7 @@ LANG_FONT_FOLDERS = {
 def _run_script(script_path: Path, args: list[str]) -> None:
     cmd = [sys.executable, str(script_path), *args]
     print(f"Running: {' '.join(shlex.quote(c) for c in cmd)}", flush=True)
-    res = subprocess.run(cmd)
+    res = subprocess.run(cmd, check=False)
     if res.returncode != 0:
         raise RuntimeError(
             f"Command failed with code {res.returncode}: {' '.join(shlex.quote(c) for c in cmd)}"
@@ -72,31 +73,24 @@ def _ensure_repo() -> Path:
 
 
 def _apply_perf_patches(repo_dir: Path) -> None:
-    """Fix thrashing LRU caches and float64 blending in the ephemeral container clone."""
+    """Tune LRU caches for large Modal workers (fast OpenCV blend is now native)."""
     patches = {
         repo_dir / "manga_ocr_dev" / "synthetic_data_generator" / "renderer.py": [
             ("_FONT_CACHE_MAX = 16", "_FONT_CACHE_MAX = 256"),
             ("_LARGE_FONT_BYTES = 25 * (1 << 20)", "_LARGE_FONT_BYTES = 256 * (1 << 20)"),
             ("_BG_IMAGE_CACHE_MAX = 128", "_BG_IMAGE_CACHE_MAX = 2048"),
+            ("_BG_IMAGE_CACHE_MAX = 512", "_BG_IMAGE_CACHE_MAX = 2048"),
             (
-                "        if _RENDER_COUNT % 250 == 0:\n"
-                "            with _FONT_CACHE_LOCK:\n"
-                "                _FONT_CACHE.clear()\n"
-                "            _trim_native_memory()",
-                "        if _RENDER_COUNT % 2000 == 0:\n"
-                "            _trim_native_memory()",
-            ),
-            (
-                "def blend(img, background):\n"
-                "    alpha = (img[:, :, 3] / 255)[:, :, np.newaxis]\n"
-                "    img = img[:, :, :3]\n"
-                "    img = (background * (1 - alpha) + img * alpha).astype(np.uint8)\n"
-                "    return img",
-                "def blend(img, background):\n"
-                "    alpha = img[:, :, 3:4].astype(np.float32) * np.float32(1.0 / 255.0)\n"
-                "    img = img[:, :, :3].astype(np.float32)\n"
-                "    out = background.astype(np.float32) * (np.float32(1.0) - alpha) + img * alpha\n"
-                "    return np.clip(out, 0, 255).astype(np.uint8)",
+                (
+                    "        if _RENDER_COUNT % 250 == 0:\n"
+                    "            with _FONT_CACHE_LOCK:\n"
+                    "                _FONT_CACHE.clear()\n"
+                    "            _trim_native_memory()"
+                ),
+                (
+                    "        if _RENDER_COUNT % 2000 == 0:\n"
+                    "            _trim_native_memory()"
+                ),
             ),
         ],
         repo_dir / "manga_ocr_dev" / "synthetic_data_generator" / "utils.py": [
@@ -233,6 +227,7 @@ def _resolve_backgrounds(
 def _stage_backgrounds_to_tmp(cache_bg_dir: Path) -> Path:
     """Stage backgrounds to /tmp fast via tar cache or 32-thread parallel copy."""
     from concurrent.futures import ThreadPoolExecutor
+
     from tqdm import tqdm
 
     tmp_bg = Path("/tmp/animetext_bg")
@@ -735,7 +730,7 @@ def run_notebook_pipeline(
             card_cmd.append("--dry-run")
         try:
             _run_script(script, card_cmd)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             print(f"Dataset card update notice: {e}")
 
     if shards:
@@ -758,6 +753,33 @@ def run_notebook_pipeline(
         "rows_uploaded": rows_to_add,
         "total_size_mb": round(total_size_mb, 2),
     }
+
+
+VALID_EDGECASE_MODES = (
+    "all",
+    "both",
+    "edgecases",
+    "clean_paragraph",
+    "paragraph",
+    "multiline",
+    "dakuten",
+    "handakuten",
+    "voicing",
+    "dense_block",
+    "dense",
+    "long_vertical",
+    "warped",
+    "hard_warp",
+    "perspective",
+    "short",
+    "whisper",
+    "thought",
+    "shout",
+    "ruby",
+    "furigana",
+    "hard_scan",
+    "scan",
+)
 
 
 @app.local_entrypoint()
@@ -793,6 +815,12 @@ def main(
     line_join: str = "auto",
     apply_repo_normalize: bool = True,
 ):
+    ec_clean = edgecase_mode.strip().lower() if edgecase_mode else ""
+    if ec_clean and ec_clean not in ("off", "none", "false") and ec_clean not in VALID_EDGECASE_MODES:
+        raise ValueError(
+            f"Unknown --edgecase-mode={edgecase_mode!r}. "
+            "Valid modes: all, clean_paragraph, dakuten, dense_block, warped, short, whisper, shout, ruby, hard_scan."
+        )
     result = run_notebook_pipeline.remote(
         language=language,
         split=split,

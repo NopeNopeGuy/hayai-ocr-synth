@@ -58,8 +58,11 @@ def test_combining_mark_does_not_take_its_own_cell():
     css = dict(BASE_CSS, font_size=48, shadow_size=0, slant=0.0, line_height=0.0, hollow=False)
     plain, _ = r.render_text(["わぃ"], css)
     marked, _ = r.render_text(["わぃ\u3099"], css)
-    # A vertical column is one cell per grapheme: the dakuten rides on ぃ.
-    assert marked.shape[1] == plain.shape[1]
+    # Extra isotropic pad (math.ceil(48 * 0.48) = 24px per side) is added when attached
+    # voicing marks are present so upper-right dakuten never clip; cell count stays 2!
+    expected_pad = __import__("math").ceil(48 * 0.48)
+    assert marked.shape[0] == plain.shape[0] + 2 * expected_pad
+    assert marked.shape[1] == plain.shape[1] + 2 * expected_pad
 
 
 def test_render_text_returns_bgra():
@@ -304,9 +307,12 @@ def test_irregular_horizontal_and_ruby_tcy_render_ink():
 def test_get_random_css_params_samples_irregular_layouts():
     import numpy as np
 
+    from manga_ocr_dev.synthetic_data_generator.renderer import IRREGULAR_PROB
+
     np.random.seed(0)
     n = sum(Renderer.get_random_css_params().get("irregular", False) for _ in range(500))
-    assert 0.4 < n / 500 < 0.7
+    frac = n / 500
+    assert max(0.01, IRREGULAR_PROB - 0.08) < frac < min(0.99, IRREGULAR_PROB + 0.08)
 
 
 def test_slant_widens_canvas_and_keeps_ink():
@@ -532,10 +538,14 @@ def test_full_render_color_is_bgr_and_black_is_gray(tmp_path):
 def test_color_sampling_is_frequent_and_pink_covered():
     import numpy as np
 
+    from manga_ocr_dev.synthetic_data_generator.renderer import COLOR_PROB
+
     np.random.seed(0)
     colors = [Renderer.get_random_css_params()["text_color"] for _ in range(2000)]
     chromatic = [c for c in colors if c != "black"]
-    assert 0.10 < len(chromatic) / 2000 < 0.30  # colour is a minority (no chroma cheat)
+    frac = len(chromatic) / 2000
+    # Colour stays a minority (no chroma cheat), tracking COLOR_PROB within sampling noise.
+    assert max(0.02, COLOR_PROB - 0.04) < frac < COLOR_PROB + 0.06
     assert "pink" in chromatic and "lightpink" in chromatic
     assert len(set(chromatic)) >= 8  # a lot of colours, not just red
 

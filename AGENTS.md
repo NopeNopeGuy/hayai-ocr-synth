@@ -86,11 +86,3 @@ python -m manga_ocr_dev.synthetic_data_generator.run_generate --help
 - Do not run destructive git operations (`reset --hard`, `clean -fdx`, `gc --prune=now`,
   history rewriting) without explicit user confirmation.
 - Commit messages use prefixes like `feat:`, `fix:`, `refactor:`, `docs:`, `chore:`.
-
-## Known environment caveats (as of 2026-12)
-
-On a clean `HEAD` checkout in this environment, five tests in
-`tests/test_pil_renderer.py` fail (combining-mark cell width, irregular-layout sampling,
-pink color coverage, faint-ink edge detection, faint white hollow on bubble). They fail
-identically without any local changes - verify against `HEAD` before blaming your diff
-(e.g. `git worktree add /tmp/head-check HEAD`).
