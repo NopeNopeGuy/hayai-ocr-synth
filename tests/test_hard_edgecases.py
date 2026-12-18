@@ -87,6 +87,18 @@ def test_rotate_crop_expands_canvas():
     assert out.shape[1] > src.shape[1]
     assert np.array_equal(rotate_crop_bgr(src, 0.0), src)
 
+    # Narrow vertical strip rotated 32° must keep its full centered ink (regression for cap_scale center shift)
+    strip = np.full((360, 60, 3), 255, dtype=np.uint8)
+    cv2.rectangle(strip, (10, 15), (50, 345), (0, 0, 0), -1)
+    rot_strip = rotate_crop_bgr(strip, 32.0, border_mode=cv2.BORDER_CONSTANT, border_value=(255, 255, 255))
+    dark_px = (rot_strip[:, :, 0] < 30).sum()
+    orig_dark = (strip[:, :, 0] < 30).sum()
+    # Scaled by s = cap_scale / (nw/w) -> area scales by s^2; check both endpoints survive near opposite corners
+    assert dark_px > 0.10 * orig_dark
+    ys, xs = np.where(rot_strip[:, :, 0] < 30)
+    assert ys.min() < rot_strip.shape[0] * 0.20 and ys.max() > rot_strip.shape[0] * 0.80
+    assert xs.min() < rot_strip.shape[1] * 0.25 and xs.max() > rot_strip.shape[1] * 0.75
+
 
 @pytest.mark.parametrize("bg_val", [255, 18])
 def test_spiky_border_preserves_ink_box_interior(bg_val):

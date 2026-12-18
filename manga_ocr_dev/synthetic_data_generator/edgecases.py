@@ -622,14 +622,11 @@ def rotate_crop_bgr(img, angle_deg: float, *, border_mode: int = cv2.BORDER_REPL
     sin_a = abs(M[0, 1])
     nw = max(w, int(math.ceil(h * sin_a + w * cos_a)))
     nh = max(h, int(math.ceil(h * cos_a + w * sin_a)))
-    # Cap extreme expansion on long strips
+    # Cap extreme expansion on long strips while keeping rotation centered at (cx, cy)!
     cap_scale = 1.65
     if max(nw / max(1, w), nh / max(1, h)) > cap_scale:
         s = cap_scale / max(nw / max(1, w), nh / max(1, h))
-        M[0, 0] *= s
-        M[0, 1] *= s
-        M[1, 0] *= s
-        M[1, 1] *= s
+        M = cv2.getRotationMatrix2D((cx, cy), ang, s)
         nw = int(math.ceil(nw * s))
         nh = int(math.ceil(nh * s))
     M[0, 2] += nw / 2.0 - cx
