@@ -1203,6 +1203,8 @@ class Renderer:
         pad = max(stroke_size, 3 * shadow_size, 2 if params.get("hollow") else 0, 0) + MIN_PAD
         if dialogue_wave > 1e-4:
             pad += math.ceil(abs(dialogue_wave) * font_size * 1.4)
+        if bool(params.get("bouten", False)):
+            pad += math.ceil(font_size * 0.35)
 
         skip_tofu = bool(params.pop("_skip_tofu_check", False))
         parsed = [_parse_line(line) for line in lines]
@@ -1427,6 +1429,19 @@ class Renderer:
             arr[:, :, 3] = (arr[:, :, 3].astype(np.float32) * faint_k).astype(np.uint8)
             main_layer = Image.fromarray(arr)
         base = Image.alpha_composite(base, main_layer)
+
+        # Non-glyph emphasis marks (bouten / 傍点) go strictly onto `base` (never `ink_mask` or GT).
+        if bool(params.get("bouten", False)):
+            from manga_ocr_dev.synthetic_data_generator.edgecases_extra import draw_bouten_decor_on_layer
+
+            draw_bouten_decor_on_layer(
+                base,
+                ops,
+                vertical=vertical,
+                font_size=font_size,
+                fill_rgba=text_rgba,
+                prob=float(params.get("bouten_prob", 0.55)),
+            )
 
         ink = None
         if sfx or return_ink_mask:

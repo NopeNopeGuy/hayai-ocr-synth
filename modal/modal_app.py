@@ -779,6 +779,26 @@ VALID_EDGECASE_MODES = (
     "furigana",
     "hard_scan",
     "scan",
+    "bouten",
+    "split_bubble",
+    "ink_weight",
+    "narration_bar",
+    "webtoon",
+    "steep_rotate",
+    "mixed_script",
+    "backpage_bleed",
+    "hard_negative",
+    "hard_negatives",
+    "negatives",
+    "anthology",
+    "anthology_cover",
+    "anthology_toc",
+    "anthology_ad",
+    "anthology_chapter_title",
+    "anthology_character_guide",
+    "anthology_afterword",
+    "anthology_colophon",
+    "anthology_preview",
 )
 
 
@@ -819,7 +839,9 @@ def main(
     if ec_clean and ec_clean not in ("off", "none", "false") and ec_clean not in VALID_EDGECASE_MODES:
         raise ValueError(
             f"Unknown --edgecase-mode={edgecase_mode!r}. "
-            "Valid modes: all, clean_paragraph, dakuten, dense_block, warped, short, whisper, shout, ruby, hard_scan."
+            "Valid modes: all, clean_paragraph, dakuten, dense_block, warped, short, whisper, shout, "
+            "ruby, hard_scan, bouten, split_bubble, ink_weight, narration_bar, webtoon, steep_rotate, "
+            "mixed_script, backpage_bleed, hard_negative, anthology (or anthology_<type>)."
         )
     result = run_notebook_pipeline.remote(
         language=language,

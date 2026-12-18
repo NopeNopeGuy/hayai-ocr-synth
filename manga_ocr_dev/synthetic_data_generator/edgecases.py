@@ -1163,6 +1163,53 @@ def apply_hard_warps_bgr(
     if scan_applied:
         applied.update(scan_applied)
 
+    # 8. Extended stress artifacts (bouten handled in render_text; image-level hooks here)
+    from manga_ocr_dev.synthetic_data_generator.edgecases_extra import (
+        apply_backpage_bleed_bgr,
+        apply_chroma_bleed_bgr,
+        apply_edge_bleed_bgr,
+        apply_ink_weight_stress_bgr,
+        draw_narration_bar_bgr,
+        draw_split_subbubble_bgr,
+    )
+
+    if params.get("narration_bar"):
+        nb_style = str(params["narration_bar"])
+        if nb_style not in ("underline", "double_rule"):
+            nb_style = "underline"
+        out = draw_narration_bar_bgr(
+            out,
+            vertical=bool(params.get("vertical", True)),
+            ink_box=ink_box,
+            style=nb_style,
+            rng=rng,
+        )
+        applied["narration_bar"] = nb_style
+
+    if params.get("split_bubble"):
+        out = draw_split_subbubble_bgr(out, ink_box=ink_box, rng=rng)
+        applied["split_bubble"] = True
+
+    bp_opt = params.get("backpage_bleed")
+    if bp_opt:
+        bp_s = None if isinstance(bp_opt, bool) else float(bp_opt)
+        out = apply_backpage_bleed_bgr(out, strength=bp_s, rng=rng)
+        applied["backpage_bleed"] = True
+
+    iw_opt = params.get("ink_weight")
+    if iw_opt:
+        iw_mode = iw_opt if isinstance(iw_opt, str) else "auto"
+        out = apply_ink_weight_stress_bgr(out, mode=iw_mode, rng=rng)
+        applied["ink_weight"] = iw_mode
+
+    if params.get("edge_bleed"):
+        out = apply_edge_bleed_bgr(out, rng=rng)
+        applied["edge_bleed"] = True
+
+    if params.get("chroma_bleed") and out.ndim == 3:
+        out = apply_chroma_bleed_bgr(out, rng=rng)
+        applied["chroma_bleed"] = True
+
     return out, applied
 
 
@@ -2729,12 +2776,102 @@ def _generate_one(task: tuple[int, str]) -> dict | None:
 
     for _ in range(24):
         try:
+            from manga_ocr_dev.synthetic_data_generator.edgecases_extra import (
+                build_anthology_crop_sample,
+                build_backpage_bleed_sample,
+                build_bouten_sample,
+                build_hard_negative_sample,
+                build_ink_weight_sample,
+                build_mixed_script_sample,
+                build_narration_bar_sample,
+                build_split_bubble_sample,
+                build_steep_rotated_sample,
+                build_webtoon_color_sample,
+            )
+            from manga_ocr_dev.synthetic_data_generator.renderer import _hatch_overlay, _screentone
+
+            if kind == "hard_negative" or kind.startswith("hard_negative_"):
+                neg_kind = kind.removeprefix("hard_negative_") if kind.startswith("hard_negative_") else None
+                img, neg_meta = build_hard_negative_sample(
+                    rng,
+                    kind=neg_kind,
+                    screentone_fn=_screentone,
+                    hatch_fn=_hatch_overlay,
+                    hard_manga_bg_fn=lambda bg0: make_hard_manga_background(
+                        bg0, screentone_fn=_screentone, hatch_fn=_hatch_overlay
+                    ),
+                    bubble_fn=draw_bubble_shape_bgra,
+                    warp_fn=lambda im, rng=None: warp_perspective_bgr(im, rng=rng),
+                )
+                ok, enc = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(cfg["jpeg_quality"])])
+                if not ok:
+                    continue
+                image_id = f"{cfg['split']}_{cfg['run_id']}_{idx:07d}"
+                return {
+                    "image": {"bytes": enc.tobytes(), "path": f"{image_id}.jpg"},
+                    "image_id": image_id,
+                    "transcription": "",
+                    "language": "ja",
+                    "vertical": False,
+                    "source": neg_meta["source"],
+                }
+
             gt_lines = None
             if kind == "clean_paragraph":
                 f_pool = cfg["clean_fonts"] if rng.random() < 0.85 else cfg["all_fonts"]
                 font_path = f_pool[int(rng.integers(0, len(f_pool)))]
                 lines, params = build_clean_paragraph(rng, cfg["blocks"], font_path, is_drawable)
                 source = "edgecase_clean_paragraph"
+            elif kind == "anthology" or kind.startswith("anthology_"):
+                a_type = kind.removeprefix("anthology_") if kind.startswith("anthology_") else None
+                f_pool = cfg["clean_fonts"] if rng.random() < 0.72 else cfg["all_fonts"]
+                font_path = f_pool[int(rng.integers(0, len(f_pool)))]
+                lines, params = build_anthology_crop_sample(
+                    rng, cfg["blocks"], font_path, is_drawable, VOICING_MARKS, anthology_type=a_type
+                )
+                source = f"anthology_{params.get('anthology_type', 'mixed')}"
+            elif kind == "bouten":
+                f_pool = cfg["clean_fonts"] if rng.random() < 0.80 else cfg["all_fonts"]
+                font_path = f_pool[int(rng.integers(0, len(f_pool)))]
+                lines, params = build_bouten_sample(rng, cfg["blocks"], font_path, is_drawable, VOICING_MARKS)
+                source = "edgecase_bouten"
+            elif kind == "split_bubble":
+                f_pool = cfg["clean_fonts"] if rng.random() < 0.75 else cfg["all_fonts"]
+                font_path = f_pool[int(rng.integers(0, len(f_pool)))]
+                lines, params = build_split_bubble_sample(rng, cfg["blocks"], font_path, is_drawable, VOICING_MARKS)
+                source = "edgecase_split_bubble"
+            elif kind == "ink_weight":
+                f_pool = cfg["clean_fonts"] if rng.random() < 0.70 else cfg["all_fonts"]
+                font_path = f_pool[int(rng.integers(0, len(f_pool)))]
+                lines, params = build_ink_weight_sample(rng, cfg["blocks"], font_path, is_drawable, VOICING_MARKS)
+                source = f"edgecase_ink_{params.get('ink_weight', 'stress')}"
+            elif kind == "narration_bar":
+                f_pool = cfg["clean_fonts"] if rng.random() < 0.80 else cfg["all_fonts"]
+                font_path = f_pool[int(rng.integers(0, len(f_pool)))]
+                lines, params = build_narration_bar_sample(rng, cfg["blocks"], font_path, is_drawable, VOICING_MARKS)
+                source = "edgecase_narration_bar"
+            elif kind == "webtoon":
+                f_pool = cfg["clean_fonts"] if rng.random() < 0.80 else cfg["all_fonts"]
+                font_path = f_pool[int(rng.integers(0, len(f_pool)))]
+                lines, params = build_webtoon_color_sample(rng, cfg["blocks"], font_path, is_drawable, VOICING_MARKS)
+                source = "edgecase_webtoon_color"
+            elif kind == "steep_rotate":
+                f_pool = cfg["expressive_fonts"] if rng.random() < 0.55 else cfg["all_fonts"]
+                font_path = f_pool[int(rng.integers(0, len(f_pool)))]
+                lines, params = build_steep_rotated_sample(rng, cfg["blocks"], font_path, is_drawable, VOICING_MARKS)
+                source = "edgecase_steep_rotate"
+            elif kind == "mixed_script":
+                f_pool = cfg["clean_fonts"] if rng.random() < 0.80 else cfg["all_fonts"]
+                font_path = f_pool[int(rng.integers(0, len(f_pool)))]
+                lines, gt_lines, params = build_mixed_script_sample(
+                    rng, cfg["blocks"], font_path, is_drawable, VOICING_MARKS
+                )
+                source = "edgecase_mixed_script"
+            elif kind == "backpage_bleed":
+                f_pool = cfg["clean_fonts"] if rng.random() < 0.80 else cfg["all_fonts"]
+                font_path = f_pool[int(rng.integers(0, len(f_pool)))]
+                lines, params = build_backpage_bleed_sample(rng, cfg["blocks"], font_path, is_drawable, VOICING_MARKS)
+                source = "edgecase_backpage_bleed"
             elif kind in ("dense_block", "warped_dense"):
                 f_pool = cfg["clean_fonts"] if rng.random() < 0.70 else cfg["all_fonts"]
                 font_path = f_pool[int(rng.integers(0, len(f_pool)))]
@@ -2943,6 +3080,26 @@ def run_edgecase_pipeline(
         "furigana": "ruby",
         "hard_scan": "hard_scan",
         "scan": "hard_scan",
+        "bouten": "bouten",
+        "split_bubble": "split_bubble",
+        "ink_weight": "ink_weight",
+        "narration_bar": "narration_bar",
+        "webtoon": "webtoon",
+        "steep_rotate": "steep_rotate",
+        "mixed_script": "mixed_script",
+        "backpage_bleed": "backpage_bleed",
+        "hard_negative": "hard_negative",
+        "hard_negatives": "hard_negative",
+        "negatives": "hard_negative",
+        "anthology": "anthology",
+        "anthology_cover": "anthology_cover",
+        "anthology_toc": "anthology_toc",
+        "anthology_ad": "anthology_ad",
+        "anthology_chapter_title": "anthology_chapter_title",
+        "anthology_character_guide": "anthology_character_guide",
+        "anthology_afterword": "anthology_afterword",
+        "anthology_colophon": "anthology_colophon",
+        "anthology_preview": "anthology_preview",
     }
     all_kinds = (
         "clean_paragraph",
@@ -2954,6 +3111,16 @@ def run_edgecase_pipeline(
         "shout",
         "ruby",
         "hard_scan",
+        "bouten",
+        "split_bubble",
+        "ink_weight",
+        "narration_bar",
+        "webtoon",
+        "steep_rotate",
+        "mixed_script",
+        "backpage_bleed",
+        "hard_negative",
+        "anthology",
     )
     if mode in ("both", "all", "edgecases"):
         fixed_mode = None
@@ -3025,14 +3192,24 @@ def run_edgecase_pipeline(
     other_share = max(0.15, 1.0 - p_ratio)
     mix_weights = (
         ("clean_paragraph", 1.0 - other_share),
-        ("dakuten", other_share * 0.22),
-        ("dense_block", other_share * 0.16),
-        ("warped_dense", other_share * 0.10),
-        ("hard_scan", other_share * 0.14),
-        ("ruby", other_share * 0.12),
-        ("whisper", other_share * 0.10),
-        ("shout", other_share * 0.08),
-        ("short", other_share * 0.08),
+        ("dakuten", other_share * 0.14),
+        ("dense_block", other_share * 0.11),
+        ("warped_dense", other_share * 0.07),
+        ("hard_scan", other_share * 0.08),
+        ("ruby", other_share * 0.07),
+        ("whisper", other_share * 0.05),
+        ("shout", other_share * 0.04),
+        ("short", other_share * 0.04),
+        ("bouten", other_share * 0.04),
+        ("split_bubble", other_share * 0.04),
+        ("ink_weight", other_share * 0.04),
+        ("narration_bar", other_share * 0.04),
+        ("webtoon", other_share * 0.04),
+        ("steep_rotate", other_share * 0.03),
+        ("mixed_script", other_share * 0.03),
+        ("backpage_bleed", other_share * 0.03),
+        ("anthology", other_share * 0.07),
+        ("hard_negative", other_share * 0.04),
     )
     cum_slots: list[tuple[int, str]] = []
     acc = 0.0
