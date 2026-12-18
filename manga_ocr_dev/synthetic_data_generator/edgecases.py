@@ -39,6 +39,12 @@ NATIVE_CURVE_PROB = 0.14
 NATIVE_GUTTER_SHADOW_PROB = 0.14
 NATIVE_MOTION_BLUR_PROB = 0.06
 NATIVE_SPIKY_BORDER_PROB = 0.06
+NATIVE_MOIRE_PROB = 0.07
+NATIVE_CREASE_PROB = 0.06
+NATIVE_DUST_PROB = 0.14
+NATIVE_PHOTOCOPY_PROB = 0.06
+NATIVE_TRANSLUCENT_BUBBLE_PROB = 0.14
+NATIVE_ALT_BUBBLE_STYLE_PROB = 0.28
 
 
 # -----------------------------------------------------------------------------
@@ -1130,6 +1136,9 @@ def apply_hard_warps_bgr(
         gs_strength = float(gs_opt)
         use_gs = gs_strength > 1e-3
     if use_gs:
+        # Soften shadow when combined with photocopy crush so outer columns stay readable
+        if gs_strength is None and params.get("photocopy"):
+            gs_strength = _rand_float(rng, 0.10, 0.24)
         out = apply_gutter_shadow_bgr(out, strength=gs_strength, rng=rng)
         applied["gutter_shadow"] = True
 
@@ -1148,6 +1157,400 @@ def apply_hard_warps_bgr(
     if use_mb:
         out = apply_motion_blur_bgr(out, ksize=mb_k, rng=rng)
         applied["motion_blur"] = True
+
+    # 7. Real-world scan / print / camera edge-case artifacts
+    out, scan_applied = apply_scan_edgecase_artifacts_bgr(out, params, is_clean=is_clean, rng=rng)
+    if scan_applied:
+        applied.update(scan_applied)
+
+    return out, applied
+
+
+# -----------------------------------------------------------------------------
+# Non-round manga bubble contours & real-world scan/print/camera artifacts
+# -----------------------------------------------------------------------------
+BUBBLE_STYLES = ("round", "shout", "thought", "whisper", "tremble")
+
+_BAYER_4X4 = (
+    np.array(
+        [
+            [0, 8, 2, 10],
+            [12, 4, 14, 6],
+            [3, 11, 1, 9],
+            [15, 7, 13, 5],
+        ],
+        dtype=np.float32,
+    )
+    + 0.5
+) / 16.0
+
+
+def draw_bubble_shape_bgra(
+    shape: tuple[int, int],
+    box: tuple[int, int, int, int],
+    style: str,
+    fill_rgba: tuple[int, int, int, int],
+    contour_rgba: tuple[int, int, int, int],
+    thickness: int,
+    *,
+    rng=None,
+) -> np.ndarray:
+    """Draw a manga speech bubble contour onto a transparent BGRA canvas.
+
+    Supports ``shout`` (starburst jagged), ``thought`` (scalloped cloud + tail dots),
+    ``whisper`` (dashed/dotted ellipse), and ``tremble`` (hand-trembled double wavy outline).
+    """
+    rng = _as_rng(rng)
+    h, w = int(shape[0]), int(shape[1])
+    xmin, ymin, xmax, ymax = (int(v) for v in box)
+    cx = (xmin + xmax) * 0.5
+    cy = (ymin + ymax) * 0.5
+    rx = max(8.0, (xmax - xmin) * 0.5)
+    ry = max(8.0, (ymax - ymin) * 0.5)
+    th = max(1, int(thickness))
+    canvas = np.zeros((h, w, 4), dtype=np.uint8)
+
+    if style == "shout":
+        # Jagged starburst bubble with alternating inner/outer spikes hugging outside the text box
+        n_spikes = _rand_int(rng, 14, 24)
+        pts = []
+        for i in range(n_spikes * 2):
+            ang = 2.0 * math.pi * i / (n_spikes * 2) + _rand_float(rng, -0.06, 0.06)
+            if i % 2 == 0:
+                k = _rand_float(rng, 1.06, 1.28)
+            else:
+                k = _rand_float(rng, 0.88, 0.99)
+            px = cx + math.cos(ang) * rx * k
+            py = cy + math.sin(ang) * ry * k
+            pts.append((int(np.clip(px, 1, w - 2)), int(np.clip(py, 1, h - 2))))
+        poly = np.array(pts, dtype=np.int32)
+        cv2.fillPoly(canvas, [poly], fill_rgba, lineType=cv2.LINE_AA)
+        cv2.polylines(canvas, [poly], True, contour_rgba, th, lineType=cv2.LINE_AA)
+        return canvas
+
+    if style == "thought":
+        # Fluffy scalloped cloud built from overlapping circles around the ellipse perimeter
+        n_lobes = _rand_int(rng, 10, 16)
+        base_r = max(10.0, min(rx, ry) * _rand_float(rng, 0.28, 0.42))
+        lobe_centers = []
+        lobe_radii = []
+        for i in range(n_lobes):
+            ang = 2.0 * math.pi * i / n_lobes + _rand_float(rng, -0.08, 0.08)
+            lx = int(np.clip(cx + math.cos(ang) * rx * 0.84, base_r * 0.5, w - 1 - base_r * 0.5))
+            ly = int(np.clip(cy + math.sin(ang) * ry * 0.84, base_r * 0.5, h - 1 - base_r * 0.5))
+            lr = max(6, int(round(base_r * _rand_float(rng, 0.78, 1.18))))
+            lobe_centers.append((lx, ly))
+            lobe_radii.append(lr)
+        # Draw outer contour ring first, then inner fill, producing a crisp merged cloud outline!
+        for (lx, ly), lr in zip(lobe_centers, lobe_radii):
+            cv2.circle(canvas, (lx, ly), lr + th, contour_rgba, -1, lineType=cv2.LINE_AA)
+        cv2.ellipse(
+            canvas,
+            (int(cx), int(cy)),
+            (max(4, int(rx * 0.86) + th), max(4, int(ry * 0.86) + th)),
+            0, 0, 360, contour_rgba, -1, lineType=cv2.LINE_AA,
+        )
+        for (lx, ly), lr in zip(lobe_centers, lobe_radii):
+            cv2.circle(canvas, (lx, ly), lr, fill_rgba, -1, lineType=cv2.LINE_AA)
+        cv2.ellipse(
+            canvas,
+            (int(cx), int(cy)),
+            (max(4, int(rx * 0.86)), max(4, int(ry * 0.86))),
+            0, 0, 360, fill_rgba, -1, lineType=cv2.LINE_AA,
+        )
+        return canvas
+
+    if style == "whisper":
+        # Dashed/dotted oval bubble outline for quiet/whispered speech
+        cv2.ellipse(
+            canvas,
+            (int(cx), int(cy)),
+            (max(4, int(rx)), max(4, int(ry))),
+            0, 0, 360, fill_rgba, -1, lineType=cv2.LINE_AA,
+        )
+        n_segs = _rand_int(rng, 22, 38)
+        duty = _rand_float(rng, 0.42, 0.62)
+        step_deg = 360.0 / n_segs
+        for i in range(n_segs):
+            a0 = i * step_deg
+            a1 = a0 + step_deg * duty
+            cv2.ellipse(
+                canvas,
+                (int(cx), int(cy)),
+                (max(4, int(rx)), max(4, int(ry))),
+                0, a0, a1, contour_rgba, th, lineType=cv2.LINE_AA,
+            )
+        return canvas
+
+    # tremble: hand-trembled wavy (optionally double-stroked) panic/fear bubble
+    n_pts = 72
+    freq1 = _rand_int(rng, 5, 11)
+    freq2 = _rand_int(rng, 13, 21)
+    ph1 = _rand_float(rng, 0.0, 2.0 * math.pi)
+    ph2 = _rand_float(rng, 0.0, 2.0 * math.pi)
+    amp = _rand_float(rng, 0.025, 0.065)
+    pts = []
+    for i in range(n_pts):
+        ang = 2.0 * math.pi * i / n_pts
+        wob = 1.0 + amp * (0.65 * math.sin(freq1 * ang + ph1) + 0.35 * math.sin(freq2 * ang + ph2))
+        px = cx + math.cos(ang) * rx * wob
+        py = cy + math.sin(ang) * ry * wob
+        pts.append((int(np.clip(px, 1, w - 2)), int(np.clip(py, 1, h - 2))))
+    poly = np.array(pts, dtype=np.int32)
+    cv2.fillPoly(canvas, [poly], fill_rgba, lineType=cv2.LINE_AA)
+    cv2.polylines(canvas, [poly], True, contour_rgba, th, lineType=cv2.LINE_AA)
+    if _rand_bool(rng, 0.55):
+        # Secondary faint trembled outer echo line
+        pts2 = []
+        off = _rand_float(rng, 2.5, 5.5)
+        for i in range(n_pts):
+            ang = 2.0 * math.pi * i / n_pts
+            wob = 1.0 + amp * 1.15 * math.sin((freq1 + 2) * ang + ph2)
+            px = cx + math.cos(ang) * (rx * wob + off)
+            py = cy + math.sin(ang) * (ry * wob + off)
+            pts2.append((int(np.clip(px, 1, w - 2)), int(np.clip(py, 1, h - 2))))
+        cv2.polylines(
+            canvas, [np.array(pts2, dtype=np.int32)], True, contour_rgba, max(1, th - 1), lineType=cv2.LINE_AA
+        )
+    return canvas
+
+
+def draw_panel_gutter_bgr(img, *, rng=None):
+    """Draw a realistic adjacent-panel gutter strip (solid black/gray or screentone) on 1-2 outer edges."""
+    rng = _as_rng(rng)
+    out = img.copy()
+    h, w = out.shape[:2]
+    is_gray = out.ndim == 2
+    n_sides = _rand_int(rng, 1, 3)
+    for _ in range(n_sides):
+        side = _rand_int(rng, 0, 4)
+        strip = max(3, int(round(min(h, w) * _rand_float(rng, 0.015, 0.045))))
+        if _rand_bool(rng, 0.72):
+            v = _rand_int(rng, 0, 26)
+        else:
+            v = _rand_int(rng, 95, 165)
+        col = v if is_gray else (v, v, v)
+        if side == 0:
+            out[:strip, :] = col
+        elif side == 1:
+            out[h - strip :, :] = col
+        elif side == 2:
+            out[:, :strip] = col
+        else:
+            out[:, w - strip :] = col
+    return out
+
+
+def apply_moire_bgr(img, strength: float | None = None, *, rng=None):
+    """Simulate scanner halftone moiré beating interference (dual angled sine waves)."""
+    rng = _as_rng(rng)
+    h, w = img.shape[:2]
+    s = float(np.clip(strength if strength is not None else _rand_float(rng, 0.06, 0.18), 0.0, 0.35))
+    if s < 1e-3:
+        return img
+    p1 = _rand_float(rng, 4.5, 11.5)
+    p2 = p1 * _rand_float(rng, 1.04, 1.22)
+    ang1 = _rand_float(rng, 0.0, math.pi)
+    ang2 = ang1 + _rand_float(rng, 0.08, 0.32)
+    xx = np.arange(w, dtype=np.float32)[None, :]
+    yy = np.arange(h, dtype=np.float32)[:, None]
+    u1 = (xx * math.cos(ang1) + yy * math.sin(ang1)) * np.float32(2.0 * math.pi / p1)
+    u2 = (xx * math.cos(ang2) + yy * math.sin(ang2)) * np.float32(2.0 * math.pi / p2)
+    pat = np.float32(0.5) * (np.sin(u1) * np.sin(u2) + np.float32(1.0))
+    mod = np.float32(1.0) - np.float32(s) * pat
+    if img.ndim == 3:
+        return np.clip(img.astype(np.float32) * mod[..., None], 0, 255).astype(np.uint8)
+    return np.clip(img.astype(np.float32) * mod, 0, 255).astype(np.uint8)
+
+
+def apply_fold_crease_bgr(img, strength: float | None = None, *, rng=None):
+    """Simulate a paper fold / magazine crease ridge (bright highlight + dark shadow band)."""
+    rng = _as_rng(rng)
+    h, w = img.shape[:2]
+    if min(h, w) < 32:
+        return img
+    s = float(np.clip(strength if strength is not None else _rand_float(rng, 18.0, 52.0), 0.0, 90.0))
+    if s < 1.0:
+        return img
+    if _rand_bool(rng, 0.5):
+        # Mostly vertical or slightly angled crease
+        ang = _rand_float(rng, -0.28, 0.28)
+        cx = _rand_float(rng, w * 0.22, w * 0.78)
+        cy = h * 0.5
+        nx, ny = math.cos(ang), math.sin(ang)
+    else:
+        ang = _rand_float(rng, -0.28, 0.28)
+        cx = w * 0.5
+        cy = _rand_float(rng, h * 0.22, h * 0.78)
+        nx, ny = -math.sin(ang), math.cos(ang)
+    width = _rand_float(rng, max(2.0, min(h, w) * 0.012), max(5.0, min(h, w) * 0.045))
+    xx = (np.arange(w, dtype=np.float32) - np.float32(cx))[None, :]
+    yy = (np.arange(h, dtype=np.float32) - np.float32(cy))[:, None]
+    d = xx * np.float32(nx) + yy * np.float32(ny)
+    # Derivative-of-Gaussian ridge: dark valley beside bright crest!
+    ridge = -(d / np.float32(width)) * np.exp(-(d * d) / np.float32(2.0 * width * width)) * np.float32(1.65 * s)
+    if img.ndim == 3:
+        return np.clip(img.astype(np.float32) + ridge[..., None], 0, 255).astype(np.uint8)
+    return np.clip(img.astype(np.float32) + ridge, 0, 255).astype(np.uint8)
+
+
+def apply_dust_and_scratches_bgr(img, density: float | None = None, *, rng=None):
+    """Add sparse scanner dust specks, fibers, and hairline vertical/diagonal scratches."""
+    rng = _as_rng(rng)
+    out = img.copy()
+    h, w = out.shape[:2]
+    is_gray = out.ndim == 2
+    d = float(np.clip(density if density is not None else _rand_float(rng, 0.35, 1.0), 0.1, 2.0))
+    area_scale = max(0.5, min(3.0, (h * w) / (256.0 * 256.0)))
+    n_specks = int(round(_rand_int(rng, 5, 18) * d * area_scale))
+    for _ in range(n_specks):
+        px = _rand_int(rng, 0, w)
+        py = _rand_int(rng, 0, h)
+        r = _rand_choice(rng, (1, 1, 1, 2))
+        v = _rand_int(rng, 0, 55) if _rand_bool(rng, 0.72) else _rand_int(rng, 215, 255)
+        col = v if is_gray else (v, v, v)
+        cv2.circle(out, (px, py), r, col, -1)
+    n_scratches = _rand_int(rng, 1, 3) if _rand_bool(rng, 0.55) else 0
+    for _ in range(n_scratches):
+        x0 = _rand_int(rng, 0, w)
+        y0 = _rand_int(rng, 0, h // 3)
+        x1 = int(np.clip(x0 + _rand_int(rng, -18, 19), 0, w - 1))
+        y1 = int(np.clip(y0 + _rand_int(rng, h // 4, h), 0, h - 1))
+        v = _rand_int(rng, 0, 70) if _rand_bool(rng, 0.5) else _rand_int(rng, 200, 255)
+        col = v if is_gray else (v, v, v)
+        cv2.line(out, (x0, y0), (x1, y1), col, 1, lineType=cv2.LINE_AA)
+    return out
+
+
+def apply_ordered_dither_bgr(img, strength: float | None = None):
+    """Apply subtle 4x4 Bayer ordered halftone dithering (older scan/gif/web comic look)."""
+    h, w = img.shape[:2]
+    s = float(np.clip(strength if strength is not None else 0.35, 0.0, 0.85))
+    if s < 1e-3:
+        return img
+    tile = np.tile(_BAYER_4X4, ((h + 3) // 4, (w + 3) // 4))[:h, :w]
+    spread = np.float32(s * 96.0)
+    f = img.astype(np.float32)
+    t_off = (tile - np.float32(0.5)) * spread
+    if f.ndim == 3:
+        f = f + t_off[..., None]
+    else:
+        f = f + t_off
+    # Soft 2-4 level quantization keeps small glyphs legible while giving crisp dither texture
+    dithered = np.where(f >= 128.0, 255.0, 0.0).astype(np.float32)
+    out = f * (1.0 - s * 0.55) + dithered * (s * 0.55)
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def apply_photocopy_threshold_bgr(img, *, rng=None, allow_dither: bool = True):
+    """Simulate harsh photocopied / 1-bit-ish doujin scan (bleach/dropout or heavy ink bleed)."""
+    rng = _as_rng(rng)
+    f = img.astype(np.float32)
+    gamma = _rand_float(rng, 0.55, 0.82) if _rand_bool(rng, 0.55) else _rand_float(rng, 1.25, 1.85)
+    out_f = np.power(np.clip(f / 255.0, 0.0, 1.0), gamma) * 255.0
+    gain = _rand_float(rng, 1.35, 2.25)
+    pivot = _rand_float(rng, 108.0, 162.0)
+    out = np.clip((out_f - pivot) * gain + 128.0, 0, 255).astype(np.uint8)
+    if allow_dither and _rand_bool(rng, 0.35):
+        out = apply_ordered_dither_bgr(out, strength=_rand_float(rng, 0.22, 0.45))
+    elif _rand_bool(rng, 0.40):
+        # Slight wet ink bleed OR dry toner stroke thinning
+        k = np.ones((2, 2), np.uint8)
+        out = cv2.erode(out, k, iterations=1) if _rand_bool(rng, 0.5) else cv2.dilate(out, k, iterations=1)
+    return out
+
+
+def apply_chromatic_aberration_bgr(img, shift: int | None = None, *, rng=None):
+    """Apply subtle RGB channel shift (1-2px) on color crops simulating cheap phone/lens optics."""
+    if img.ndim != 3 or img.shape[2] != 3:
+        return img
+    rng = _as_rng(rng)
+    s = int(shift) if shift is not None else _rand_choice(rng, (1, 1, 2))
+    if s <= 0:
+        return img
+    dx = s if _rand_bool(rng, 0.5) else -s
+    out = img.copy()
+    if dx > 0:
+        out[:, dx:, 2] = img[:, :-dx, 2]
+        out[:, :-dx, 0] = img[:, dx:, 0]
+    else:
+        adx = -dx
+        out[:, :-adx, 2] = img[:, adx:, 2]
+        out[:, adx:, 0] = img[:, :-adx, 0]
+    return out
+
+
+def apply_scan_edgecase_artifacts_bgr(img, params: dict, *, is_clean: bool = False, rng=None):
+    """Apply optional moiré, fold crease, scanner dust/scratches, photocopy crush, gutter & lens shift."""
+    rng = _as_rng(rng)
+    out = img
+    applied: dict = {}
+
+    hard_scan = bool(params.get("hard_scan", False))
+
+    gutter_opt = params.get("panel_gutter", None)
+    if bool(gutter_opt):
+        out = draw_panel_gutter_bgr(out, rng=rng)
+        applied["panel_gutter"] = True
+
+    moire_opt = params.get("moire", None)
+    if moire_opt is None:
+        use_moire = _rand_bool(rng, 0.48 if hard_scan else (0.0 if is_clean else NATIVE_MOIRE_PROB))
+        m_str = None
+    elif isinstance(moire_opt, bool):
+        use_moire = moire_opt
+        m_str = None
+    else:
+        m_str = float(moire_opt)
+        use_moire = m_str > 1e-3
+    if use_moire:
+        out = apply_moire_bgr(out, strength=m_str, rng=rng)
+        applied["moire"] = True
+
+    crease_opt = params.get("fold_crease", None)
+    if crease_opt is None:
+        use_crease = _rand_bool(rng, 0.42 if hard_scan else (0.0 if is_clean else NATIVE_CREASE_PROB))
+        c_str = None
+    elif isinstance(crease_opt, bool):
+        use_crease = crease_opt
+        c_str = None
+    else:
+        c_str = float(crease_opt)
+        use_crease = c_str > 1e-3
+    if use_crease:
+        out = apply_fold_crease_bgr(out, strength=c_str, rng=rng)
+        applied["fold_crease"] = True
+
+    dust_opt = params.get("scanner_dust", None)
+    if dust_opt is None:
+        use_dust = _rand_bool(rng, 0.55 if hard_scan else (0.03 if is_clean else NATIVE_DUST_PROB))
+        d_str = None
+    elif isinstance(dust_opt, bool):
+        use_dust = dust_opt
+        d_str = None
+    else:
+        d_str = float(dust_opt)
+        use_dust = d_str > 1e-3
+    if use_dust:
+        out = apply_dust_and_scratches_bgr(out, density=d_str, rng=rng)
+        applied["scanner_dust"] = True
+
+    pc_opt = params.get("photocopy", None)
+    if pc_opt is None:
+        use_pc = _rand_bool(rng, 0.42 if hard_scan else (0.0 if is_clean else NATIVE_PHOTOCOPY_PROB))
+    else:
+        use_pc = bool(pc_opt)
+    if use_pc:
+        out = apply_photocopy_threshold_bgr(out, rng=rng)
+        applied["photocopy"] = True
+
+    if params.get("ordered_dither"):
+        out = apply_ordered_dither_bgr(out, strength=_rand_float(rng, 0.22, 0.45))
+        applied["ordered_dither"] = True
+
+    if out.ndim == 3 and (params.get("chromatic_aberration") or (hard_scan and _rand_bool(rng, 0.30))):
+        out = apply_chromatic_aberration_bgr(out, rng=rng)
+        applied["chromatic_aberration"] = True
 
     return out, applied
 
@@ -1737,6 +2140,352 @@ def build_dense_block_sample(
     return lines, params
 
 
+def _is_cjk_kanji(ch: str) -> bool:
+    if not ch:
+        return False
+    cp = ord(ch)
+    return 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF
+
+
+_COMMON_RUBY_HIRA = (
+    "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん"
+    "がぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽゃゅょっ"
+)
+
+
+def _inject_random_ruby(
+    rng,
+    line: str,
+    font_path: str,
+    is_drawable_fn,
+    *,
+    word_prob: float = 0.85,
+) -> tuple[str, str]:
+    """Wrap kanji runs in ``<ruby>base<rt>kana</rt></ruby>`` while returning plain GT separately."""
+    kana_pool = [c for c in _COMMON_RUBY_HIRA if is_drawable_fn(font_path, c)]
+    if not kana_pool or "<" in line or ">" in line:
+        return line, line
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if _is_cjk_kanji(line[i]):
+            j = i
+            while j < n and _is_cjk_kanji(line[j]):
+                j += 1
+            base = line[i:j]
+            if _rand_bool(rng, word_prob):
+                r_len = min(len(base) * 2 + 1, max(1, len(base) + _rand_int(rng, 0, 2)))
+                rt = "".join(kana_pool[_rand_int(rng, 0, len(kana_pool))] for _ in range(r_len))
+                out.append(f"<ruby>{base}<rt>{rt}</rt></ruby>")
+            else:
+                out.append(base)
+            i = j
+        else:
+            out.append(line[i])
+            i += 1
+    return "".join(out), line
+
+
+def build_short_utterance_sample(
+    rng,
+    blocks: list[list[str]],
+    font_path: str,
+    is_drawable_fn,
+    *,
+    real_dakuten: list[str] | None = None,
+    real_voiced: list[str] | None = None,
+    real_exclam: list[str] | None = None,
+) -> tuple[list[str], dict]:
+    """Build 1-3 char / punctuation-heavy ultra-short crops to curb OCR hallucinations on tiny bubbles."""
+    pool = (real_exclam or []) + (real_dakuten or []) + (real_voiced or [])
+    roll = _rand_float(rng, 0.0, 1.0)
+    # Also guard short-utterance single-char / single-grapheme slices (low < high always)
+    if roll < 0.35 and pool:
+        # Short slice (1-3 graphemes) from a real corpus utterance (never hardcoded)
+        raw = _clean_jp_line(str(pool[_rand_int(rng, 0, len(pool))]))
+        gs = split_graphemes_with_voicing(raw)
+        k_max = min(3, max(1, len(gs)))
+        k = _rand_int(rng, 1, k_max + 1)
+        start = _rand_int(rng, 0, max(1, len(gs) - k + 1))
+        text = "".join(gs[start : start + k])
+    elif roll < 0.65 and blocks:
+        blk = blocks[_rand_int(rng, 0, len(blocks))]
+        ln = _clean_jp_line(str(blk[_rand_int(rng, 0, len(blk))]))
+        gs = split_graphemes_with_voicing(ln)
+        k_max = min(3, max(1, len(gs)))
+        k = _rand_int(rng, 1, k_max + 1)
+        start = _rand_int(rng, 0, max(1, len(gs) - k + 1))
+        text = "".join(gs[start : start + k])
+    else:
+        # Repeated punctuation / elongation / ellipsis stress test (classic decoder-loop trigger)
+        syms = [s for s in ("！", "？", "…", "―", "っ", "ー", "!", "?") if is_drawable_fn(font_path, s)]
+        if not syms:
+            raise ValueError("font missing punctuation glyphs")
+        ch1 = _rand_choice(rng, syms)
+        if _rand_bool(rng, 0.45) and len(syms) >= 2:
+            ch2 = _rand_choice(rng, syms)
+            text = (ch1 + ch2) * _rand_int(rng, 1, 3)
+        else:
+            text = ch1 * _rand_int(rng, 1, 6)
+
+    text = text.strip()
+    if not text:
+        raise ValueError("empty short utterance")
+    for ch in set(text):
+        if ch not in VOICING_MARKS and not is_drawable_fn(font_path, ch):
+            raise ValueError(f"font cannot draw {ch!r}")
+
+    bubble_style = _rand_choice(
+        rng, ("round", "thought", "shout", "whisper", "tremble"), p=[0.30, 0.20, 0.20, 0.15, 0.15]
+    )
+    draw_bubble = _rand_bool(rng, 0.80)
+    params = {
+        "lang": "ja",
+        "font_path": font_path,
+        "font_size": _rand_int(rng, 44, 88),
+        "vertical": _rand_bool(rng, 0.72),
+        "draw_bubble": draw_bubble,
+        "bubble_style": bubble_style,
+        "bubble_alpha": _rand_float(rng, 0.65, 1.0) if (draw_bubble and _rand_bool(rng, 0.28)) else 1.0,
+        "tight": (not draw_bubble),
+        "hard_manga_bg": (not draw_bubble) and _rand_bool(rng, 0.55),
+        "stroke_size": 0 if draw_bubble else _rand_choice(rng, (3, 4, 5)),
+        "stroke_color": "white",
+        "text_color": "black",
+        "color_mode": "solid",
+        "irregular": _rand_bool(rng, 0.40),
+        "dialogue_wave": _rand_float(rng, 0.04, 0.11) if bubble_style == "tremble" else 0.0,
+        "hard_warp": _rand_bool(rng, 0.35),
+        "panel_gutter": _rand_bool(rng, 0.22),
+        "scanner_dust": _rand_bool(rng, 0.25),
+        "no_invert": True,
+    }
+    return [text], params
+
+
+def _wrap_to_bubble_lines(lines: list[str], *, max_chars: int = 16, max_lines: int = 6) -> list[str]:
+    """Slice overly long lines into natural manga bubble column lengths (never loses characters)."""
+    out: list[str] = []
+    for ln in lines:
+        s = _clean_jp_line(ln)
+        if not s:
+            continue
+        while len(s) > max_chars and len(out) < max_lines:
+            out.append(s[:max_chars])
+            s = s[max_chars:]
+        if s and len(out) < max_lines:
+            out.append(s)
+        if len(out) >= max_lines:
+            break
+    return out
+
+
+def build_whisper_thought_sample(
+    rng,
+    blocks: list[list[str]],
+    font_path: str,
+    is_drawable_fn,
+) -> tuple[list[str], dict]:
+    """Build whispered/inner-monologue bubbles (dashed/cloud contours, translucent fill, subtle wave)."""
+    src_block = list(blocks[_rand_int(rng, 0, len(blocks))])
+    hi = min(5, len(src_block))
+    n_lines = _rand_int(rng, 1, hi + 1) if hi >= 2 else len(src_block)
+    start = _rand_int(rng, 0, max(1, len(src_block) - n_lines + 1)) if len(src_block) > n_lines else 0
+    raw_lines = [_clean_jp_line(ln) for ln in src_block[start : start + n_lines] if _clean_jp_line(ln)]
+    lines = _wrap_to_bubble_lines(raw_lines, max_chars=_rand_int(rng, 9, 15), max_lines=_rand_int(rng, 3, 6))
+    if not lines:
+        raise ValueError("empty whisper block")
+    for ch in set("".join(lines)):
+        if ch not in VOICING_MARKS and not is_drawable_fn(font_path, ch):
+            raise ValueError(f"font cannot draw {ch!r}")
+
+    style = _rand_choice(rng, ("whisper", "thought", "tremble"), p=[0.42, 0.38, 0.20])
+    translucent = _rand_bool(rng, 0.55)
+    gray_ink = _rand_int(rng, 18, 92) if _rand_bool(rng, 0.45) else 0
+    params = {
+        "lang": "ja",
+        "font_path": font_path,
+        "font_size": _rand_int(rng, 24, 42),
+        "vertical": _rand_bool(rng, 0.80),
+        "line_height": _rand_float(rng, 0.16, 0.42),
+        "text_color": f"#{gray_ink:02x}{gray_ink:02x}{gray_ink:02x}",
+        "color_mode": "solid",
+        "stroke_size": 0,
+        "shadow_size": 0,
+        "draw_bubble": True,
+        "bubble_style": style,
+        "bubble_alpha": _rand_float(rng, 0.62, 0.86) if translucent else 1.0,
+        "dialogue_wave": _rand_float(rng, 0.04, 0.10) if (style == "tremble" or _rand_bool(rng, 0.35)) else 0.0,
+        "hard_warp": _rand_bool(rng, 0.38),
+        "moire": _rand_bool(rng, 0.18),
+        "fold_crease": _rand_bool(rng, 0.15),
+        "gutter_shadow": _rand_bool(rng, 0.30),
+        "panel_gutter": _rand_bool(rng, 0.20),
+        "no_invert": True,
+        "min_effective_font": CLEAN_BG_MIN_EFFECTIVE_FONT,
+    }
+    return lines, params
+
+
+def build_shout_burst_sample(
+    rng,
+    blocks: list[list[str]],
+    font_path: str,
+    is_drawable_fn,
+    *,
+    real_exclam: list[str] | None = None,
+    real_voiced: list[str] | None = None,
+) -> tuple[list[str], dict]:
+    """Build jagged starburst shout bubbles with bold irregular elongated text & perspective warp."""
+    pool = (real_exclam or []) + (real_voiced or [])
+    if pool and _rand_bool(rng, 0.55):
+        n_lines = _rand_int(rng, 1, 4)
+        lines = []
+        for _ in range(n_lines):
+            raw = _clean_jp_line(str(pool[_rand_int(rng, 0, len(pool))]))
+            lines.append(_elongate_ja_line(rng, raw, max_len=12))
+    else:
+        blk = blocks[_rand_int(rng, 0, len(blocks))]
+        ln = _clean_jp_line(str(blk[_rand_int(rng, 0, len(blk))]))
+        ln = _elongate_ja_line(rng, ln, max_len=16)
+        if len(ln) > 7:
+            mid = len(ln) // 2
+            lines = [ln[:mid], ln[mid:]]
+        else:
+            lines = [ln]
+    lines = [ln for ln in lines if ln]
+    if not lines:
+        raise ValueError("empty shout sample")
+    for ch in set("".join(lines)):
+        if ch not in VOICING_MARKS and not is_drawable_fn(font_path, ch):
+            raise ValueError(f"font cannot draw {ch!r}")
+
+    params = {
+        "lang": "ja",
+        "font_path": font_path,
+        "font_size": _rand_int(rng, 38, 66),
+        "vertical": _rand_bool(rng, 0.82),
+        "line_height": _rand_float(rng, 0.08, 0.28),
+        "letter_spacing": _rand_float(rng, -0.08, 0.03),
+        "text_color": "black",
+        "color_mode": "solid",
+        "stroke_size": _rand_choice(rng, (0, 0, 2, 3)),
+        "stroke_color": "white",
+        "draw_bubble": True,
+        "bubble_style": "shout",
+        "bubble_alpha": 1.0,
+        "irregular": True,
+        "line_scale_min": 0.86,
+        "line_scale_max": 1.18,
+        "line_shift": _rand_float(rng, 0.15, 0.55),
+        "char_jitter_prob": 0.72,
+        "char_scale_min": 0.84,
+        "char_scale_max": 1.24,
+        "wobble": _rand_float(rng, 0.03, 0.08),
+        "rotate": _rand_float(rng, 1.5, 6.0),
+        "small_kana": True,
+        "taper_end_prob": 0.45,
+        "hard_warp": _rand_bool(rng, 0.65),
+        "block_rotate": _rand_float(rng, -10.0, 10.0) if _rand_bool(rng, 0.45) else 0.0,
+        "photocopy": _rand_bool(rng, 0.22),
+        "scanner_dust": _rand_bool(rng, 0.28),
+        "no_invert": True,
+    }
+    return lines, params
+
+
+def build_ruby_dialogue_sample(
+    rng,
+    blocks: list[list[str]],
+    font_path: str,
+    is_drawable_fn,
+) -> tuple[list[str], list[str], dict]:
+    """Build multi-column vertical dialogue with dense furigana; returns ``(render_lines, gt_lines, params)``.
+
+    Ground truth NEVER includes ruby readings (matches repo invariant).
+    """
+    src_block = list(blocks[_rand_int(rng, 0, len(blocks))])
+    hi = min(8, len(src_block))
+    n_lines = _rand_int(rng, 1, hi + 1) if hi >= 2 else len(src_block)
+    start = _rand_int(rng, 0, max(1, len(src_block) - n_lines + 1)) if len(src_block) > n_lines else 0
+    raw_plain = [_clean_jp_line(ln) for ln in src_block[start : start + n_lines] if _clean_jp_line(ln)]
+    plain_lines = _wrap_to_bubble_lines(raw_plain, max_chars=_rand_int(rng, 10, 16), max_lines=_rand_int(rng, 4, 8))
+    if not plain_lines or not any(_is_cjk_kanji(c) for ln in plain_lines for c in ln):
+        raise ValueError("ruby sample needs kanji")
+    for ch in set("".join(plain_lines)):
+        if ch not in VOICING_MARKS and not is_drawable_fn(font_path, ch):
+            raise ValueError(f"font cannot draw {ch!r}")
+
+    render_lines = []
+    gt_lines = []
+    for ln in plain_lines:
+        r_ln, g_ln = _inject_random_ruby(rng, ln, font_path, is_drawable_fn, word_prob=_rand_float(rng, 0.65, 1.0))
+        render_lines.append(r_ln)
+        gt_lines.append(g_ln)
+
+    use_bubble = _rand_bool(rng, 0.55)
+    params = {
+        "lang": "ja",
+        "font_path": font_path,
+        "font_size": _rand_int(rng, 30, 44),
+        "vertical": _rand_bool(rng, 0.88),
+        "line_height": _rand_float(rng, 0.14, 0.34),
+        "text_color": "black",
+        "color_mode": "solid",
+        "stroke_size": 0,
+        "draw_bubble": use_bubble,
+        "bubble_style": _rand_choice(rng, ("round", "thought", "whisper"), p=[0.65, 0.20, 0.15]),
+        "clean_bg": not use_bubble,
+        "hard_warp": _rand_bool(rng, 0.45),
+        "moire": _rand_bool(rng, 0.16),
+        "fold_crease": _rand_bool(rng, 0.14),
+        "gutter_shadow": _rand_bool(rng, 0.28),
+        "raw_scan_hard": False,
+        "no_invert": True,
+        "min_effective_font": CLEAN_BG_MIN_EFFECTIVE_FONT,
+        "max_size": 640,
+    }
+    return render_lines, gt_lines, params
+
+
+def build_hard_scan_sample(
+    rng,
+    blocks: list[list[str]],
+    font_path: str,
+    is_drawable_fn,
+    *,
+    real_exclam: list[str] | None = None,
+    real_voiced: list[str] | None = None,
+    real_dakuten: list[str] | None = None,
+) -> tuple[list[str], dict]:
+    """Build multi-column or dense crops hit with real-world scan horrors (moiré, crease, dust, photocopy, warp)."""
+    if _rand_bool(rng, 0.50):
+        lines, params = build_dense_block_sample(
+            rng,
+            blocks,
+            font_path,
+            is_drawable_fn,
+            real_dakuten=real_dakuten,
+            real_voiced=real_voiced,
+            real_exclam=real_exclam,
+            force_warp=_rand_bool(rng, 0.72),
+        )
+    else:
+        lines, params = build_clean_paragraph(rng, blocks, font_path, is_drawable_fn)
+    params.update({
+        "hard_scan": True,
+        "moire": _rand_float(rng, 0.08, 0.20) if _rand_bool(rng, 0.72) else False,
+        "fold_crease": _rand_float(rng, 20.0, 56.0) if _rand_bool(rng, 0.65) else False,
+        "scanner_dust": _rand_float(rng, 0.45, 1.15) if _rand_bool(rng, 0.75) else False,
+        "photocopy": _rand_bool(rng, 0.60),
+        "panel_gutter": _rand_bool(rng, 0.35),
+        "gutter_shadow": _rand_bool(rng, 0.55),
+        "ordered_dither": _rand_bool(rng, 0.25),
+    })
+    return lines, params
+
+
 def build_clean_paragraph(rng, blocks: list[list[str]], font_path: str, is_drawable_fn) -> tuple[list[str], dict]:
     # 100% real coherent multi-line blocks from corpora (zero hardcoded text)
     src_block = list(blocks[int(rng.integers(0, len(blocks)))])
@@ -1747,6 +2496,8 @@ def build_clean_paragraph(rng, blocks: list[list[str]], font_path: str, is_drawa
         lines = src_block[start : start + want_n]
     else:
         lines = src_block
+    # Keep lines naturally bounded even if caller passed raw unwrapped corpus lines
+    lines = _wrap_to_bubble_lines(lines, max_chars=26, max_lines=want_n)
 
     vertical = bool(rng.random() < 0.08)
 
@@ -1978,6 +2729,7 @@ def _generate_one(task: tuple[int, str]) -> dict | None:
 
     for _ in range(24):
         try:
+            gt_lines = None
             if kind == "clean_paragraph":
                 f_pool = cfg["clean_fonts"] if rng.random() < 0.85 else cfg["all_fonts"]
                 font_path = f_pool[int(rng.integers(0, len(f_pool)))]
@@ -1997,6 +2749,54 @@ def _generate_one(task: tuple[int, str]) -> dict | None:
                     force_warp=(True if kind == "warped_dense" else None),
                 )
                 source = "edgecase_dense_warped" if params.get("hard_warp") else "edgecase_dense_block"
+            elif kind == "short":
+                f_pool = cfg["expressive_fonts"] if rng.random() < 0.55 else cfg["all_fonts"]
+                font_path = f_pool[int(rng.integers(0, len(f_pool)))]
+                lines, params = build_short_utterance_sample(
+                    rng,
+                    cfg["blocks"],
+                    font_path,
+                    is_drawable,
+                    real_dakuten=cfg["real_dakuten"],
+                    real_voiced=cfg["real_voiced"],
+                    real_exclam=cfg["real_exclam"],
+                )
+                source = "edgecase_short"
+            elif kind == "whisper":
+                f_pool = cfg["clean_fonts"] if rng.random() < 0.75 else cfg["all_fonts"]
+                font_path = f_pool[int(rng.integers(0, len(f_pool)))]
+                lines, params = build_whisper_thought_sample(rng, cfg["blocks"], font_path, is_drawable)
+                source = "edgecase_whisper_thought"
+            elif kind == "shout":
+                f_pool = cfg["expressive_fonts"] if rng.random() < 0.70 else cfg["all_fonts"]
+                font_path = f_pool[int(rng.integers(0, len(f_pool)))]
+                lines, params = build_shout_burst_sample(
+                    rng,
+                    cfg["blocks"],
+                    font_path,
+                    is_drawable,
+                    real_exclam=cfg["real_exclam"],
+                    real_voiced=cfg["real_voiced"],
+                )
+                source = "edgecase_shout"
+            elif kind == "ruby":
+                f_pool = cfg["clean_fonts"] if rng.random() < 0.80 else cfg["all_fonts"]
+                font_path = f_pool[int(rng.integers(0, len(f_pool)))]
+                lines, gt_lines, params = build_ruby_dialogue_sample(rng, cfg["blocks"], font_path, is_drawable)
+                source = "edgecase_ruby"
+            elif kind == "hard_scan":
+                f_pool = cfg["clean_fonts"] if rng.random() < 0.75 else cfg["all_fonts"]
+                font_path = f_pool[int(rng.integers(0, len(f_pool)))]
+                lines, params = build_hard_scan_sample(
+                    rng,
+                    cfg["blocks"],
+                    font_path,
+                    is_drawable,
+                    real_exclam=cfg["real_exclam"],
+                    real_voiced=cfg["real_voiced"],
+                    real_dakuten=cfg["real_dakuten"],
+                )
+                source = "edgecase_hard_scan"
             else:
                 f_pool = cfg["expressive_fonts"] if rng.random() < 0.72 else cfg["all_fonts"]
                 font_path = f_pool[int(rng.integers(0, len(f_pool)))]
@@ -2016,10 +2816,11 @@ def _generate_one(task: tuple[int, str]) -> dict | None:
             if not ok:
                 continue
             image_id = f"{cfg['split']}_{cfg['run_id']}_{idx:07d}"
+            label_lines = gt_lines if gt_lines is not None else lines
             if cfg["apply_normalize"]:
-                transcription = cfg["join_str"].join(normalizer(ln) for ln in lines)
+                transcription = cfg["join_str"].join(normalizer(ln) for ln in label_lines)
             else:
-                transcription = cfg["join_str"].join(lines)
+                transcription = cfg["join_str"].join(label_lines)
             if not transcription:
                 continue
             return {
@@ -2121,26 +2922,59 @@ def run_edgecase_pipeline(
     from tqdm import tqdm
 
     mode = edgecase_mode.strip().lower()
-    dense_ratio = 0.0
+    single_modes = {
+        "clean_paragraph": "clean_paragraph",
+        "paragraph": "clean_paragraph",
+        "multiline": "clean_paragraph",
+        "dakuten": "dakuten",
+        "handakuten": "dakuten",
+        "voicing": "dakuten",
+        "dense_block": "dense_block",
+        "dense": "dense_block",
+        "long_vertical": "dense_block",
+        "warped": "warped_dense",
+        "hard_warp": "warped_dense",
+        "perspective": "warped_dense",
+        "short": "short",
+        "whisper": "whisper",
+        "thought": "whisper",
+        "shout": "shout",
+        "ruby": "ruby",
+        "furigana": "ruby",
+        "hard_scan": "hard_scan",
+        "scan": "hard_scan",
+    }
+    all_kinds = (
+        "clean_paragraph",
+        "dakuten",
+        "dense_block",
+        "warped_dense",
+        "short",
+        "whisper",
+        "shout",
+        "ruby",
+        "hard_scan",
+    )
     if mode in ("both", "all", "edgecases"):
-        dense_ratio = 0.25
-        rem = 1.0 - dense_ratio
-        p_ratio = float(min(1.0, max(0.0, edgecase_paragraph_ratio))) * rem
-    elif mode in ("clean_paragraph", "paragraph", "multiline"):
-        p_ratio = 1.0
-    elif mode in ("dakuten", "handakuten", "voicing"):
-        p_ratio = 0.0
-    elif mode in ("dense_block", "dense", "long_vertical"):
-        p_ratio = 0.0
-        dense_ratio = 1.0
-    elif mode in ("warped", "hard_warp", "perspective"):
-        p_ratio = 0.0
-        dense_ratio = 1.0
+        fixed_mode = None
+        p_ratio = float(min(1.0, max(0.0, edgecase_paragraph_ratio)))
+    elif mode in single_modes:
+        fixed_mode = single_modes[mode]
+        p_ratio = 1.0 if fixed_mode == "clean_paragraph" else 0.0
     else:
-        raise ValueError(
-            f"Unknown edgecase_mode={edgecase_mode!r}. "
-            "Use 'all', 'clean_paragraph', 'dakuten', 'dense_block', or 'warped'."
-        )
+        valid = ", ".join((
+            "all",
+            "clean_paragraph",
+            "dakuten",
+            "dense_block",
+            "warped",
+            "short",
+            "whisper",
+            "shout",
+            "ruby",
+            "hard_scan",
+        ))
+        raise ValueError(f"Unknown edgecase_mode={edgecase_mode!r}. Use {valid}.")
 
     normalizer = import_repo_normalizer()
     if dakuten_char == "auto":
@@ -2187,22 +3021,32 @@ def run_edgecase_pipeline(
         "split": split,
     }
 
+    # Balanced edge-case mix in 'all' mode; respects edgecase_paragraph_ratio for the clean_paragraph slice
+    other_share = max(0.15, 1.0 - p_ratio)
+    mix_weights = (
+        ("clean_paragraph", 1.0 - other_share),
+        ("dakuten", other_share * 0.22),
+        ("dense_block", other_share * 0.16),
+        ("warped_dense", other_share * 0.10),
+        ("hard_scan", other_share * 0.14),
+        ("ruby", other_share * 0.12),
+        ("whisper", other_share * 0.10),
+        ("shout", other_share * 0.08),
+        ("short", other_share * 0.08),
+    )
+    cum_slots: list[tuple[int, str]] = []
+    acc = 0.0
+    for k_name, w in mix_weights:
+        acc += w
+        cum_slots.append((int(round(acc * 1000)), k_name))
+
     def _kind_for(i: int) -> str:
-        if mode in ("warped", "hard_warp", "perspective"):
-            return "warped_dense"
-        if dense_ratio >= 1.0:
-            return "dense_block"
-        if p_ratio >= 1.0:
-            return "clean_paragraph"
-        if p_ratio <= 0.0 and dense_ratio <= 0.0:
-            return "dakuten"
+        if fixed_mode is not None:
+            return fixed_mode
         slot = i % 1000
-        d_cut = int(round(dense_ratio * 1000))
-        p_cut = d_cut + int(round(p_ratio * 1000))
-        if slot < d_cut:
-            return "dense_block"
-        if slot < p_cut:
-            return "clean_paragraph"
+        for cut, k_name in cum_slots:
+            if slot < cut:
+                return k_name
         return "dakuten"
 
     preview_bytes = None
@@ -2211,10 +3055,7 @@ def run_edgecase_pipeline(
         _worker_init(worker_cfg)
         prev_recs = []
         for i in range(max(2, preview_n)):
-            if dense_ratio >= 1.0 or p_ratio >= 1.0:
-                kind = _kind_for(i)
-            else:
-                kind = ["clean_paragraph", "dakuten", "dense_block", "warped_dense"][i % 4]
+            kind = fixed_mode if fixed_mode is not None else all_kinds[i % len(all_kinds)]
             rec = _generate_one((i, kind))
             if rec is not None:
                 prev_recs.append(rec)

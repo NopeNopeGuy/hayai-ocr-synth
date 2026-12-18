@@ -9,11 +9,24 @@ import pytest
 
 from manga_ocr_dev.synthetic_data_generator.edgecases import (
     _elongate_ja_line,
+    apply_chromatic_aberration_bgr,
+    apply_dust_and_scratches_bgr,
+    apply_fold_crease_bgr,
     apply_gutter_shadow_bgr,
     apply_hard_warps_bgr,
+    apply_moire_bgr,
     apply_motion_blur_bgr,
+    apply_ordered_dither_bgr,
+    apply_photocopy_threshold_bgr,
     build_dense_block_sample,
+    build_hard_scan_sample,
+    build_ruby_dialogue_sample,
+    build_short_utterance_sample,
+    build_shout_burst_sample,
+    build_whisper_thought_sample,
+    draw_bubble_shape_bgra,
     draw_frame_border_bgr,
+    draw_panel_gutter_bgr,
     draw_spiky_bubble_edge_bgr,
     rotate_crop_bgr,
     warp_curved_bgr,
@@ -177,3 +190,77 @@ def test_build_dense_block_and_render_with_perspective(tmp_path):
     assert min(img.shape[:2]) >= 120
     assert max(img.shape[:2]) <= params["max_size"]
     assert "perspective" in out_params.get("applied_warps", {})
+
+
+@pytest.mark.parametrize("style", ["shout", "thought", "whisper", "tremble"])
+def test_draw_bubble_shape_bgra_styles(style):
+    rng = np.random.default_rng(13)
+    bubble = draw_bubble_shape_bgra(
+        (240, 280),
+        (36, 36, 244, 204),
+        style,
+        (255, 255, 255, 255),
+        (0, 0, 0, 255),
+        2,
+        rng=rng,
+    )
+    assert bubble.shape == (240, 280, 4) and bubble.dtype == np.uint8
+    assert (bubble[:, :, 3] > 200).sum() > 10_000
+    # Contour ink must be present (dark pixels)
+    assert ((bubble[:, :, 3] > 200) & (bubble[:, :, 0] < 40)).sum() > 100
+
+
+@pytest.mark.parametrize("gray", [False, True])
+def test_scan_artifacts_preserve_shape_and_modify_pixels(gray):
+    src = _sample_card(gray=gray)
+    rng = np.random.default_rng(21)
+    assert not np.array_equal(draw_panel_gutter_bgr(src, rng=rng), src)
+    assert not np.array_equal(apply_moire_bgr(src, strength=0.18, rng=rng), src)
+    assert not np.array_equal(apply_fold_crease_bgr(src, strength=40.0, rng=rng), src)
+    assert not np.array_equal(apply_dust_and_scratches_bgr(src, density=1.0, rng=rng), src)
+    assert not np.array_equal(apply_ordered_dither_bgr(src, strength=0.4), src)
+    assert not np.array_equal(apply_photocopy_threshold_bgr(src, rng=rng), src)
+    if not gray:
+        assert not np.array_equal(apply_chromatic_aberration_bgr(src, shift=2, rng=rng), src)
+    else:
+        assert np.array_equal(apply_chromatic_aberration_bgr(src, shift=2, rng=rng), src)
+
+
+@pytest.mark.skipif(not os.path.exists(FONT), reason="test font not available")
+def test_new_edgecase_builders_and_ruby_gt_invariant(tmp_path):
+    bg = np.full((300, 300, 3), 235, dtype=np.uint8)
+    bg_p = str(tmp_path / "bg_0_0_300_300.jpg")
+    cv2.imwrite(bg_p, bg)
+    r = Renderer(background_df=pd.DataFrame([{"path": bg_p, "h": 300, "w": 300, "ratio": 1.0}]))
+    corpus = [["発展を遂げた貨幣経済に対して、後戻りする形の改革が民衆に受け入れられるはずもありません。"]]
+    exclam = ["あああ！", "おおおっ！"]
+    rng = np.random.default_rng(99)
+
+    s_lines, s_params = build_short_utterance_sample(rng, corpus, FONT, is_drawable, real_exclam=exclam)
+    assert len(s_lines) == 1 and 1 <= len(s_lines[0]) <= 8
+    img, _ = r.render(s_lines, override_css_params=dict(s_params, max_size=600))
+    assert min(img.shape[:2]) >= 32
+
+    w_lines, w_params = build_whisper_thought_sample(rng, corpus, FONT, is_drawable)
+    assert w_params["bubble_style"] in ("whisper", "thought", "tremble")
+    img, _ = r.render(w_lines, override_css_params=dict(w_params, dialogue_wave=0.06, bubble_alpha=0.75))
+    assert min(img.shape[:2]) >= 32
+
+    sh_lines, sh_params = build_shout_burst_sample(rng, corpus, FONT, is_drawable, real_exclam=exclam)
+    assert sh_params["bubble_style"] == "shout"
+    img, _ = r.render(sh_lines, override_css_params=sh_params)
+    assert min(img.shape[:2]) >= 32
+
+    r_lines, gt_lines, rb_params = build_ruby_dialogue_sample(rng, corpus, FONT, is_drawable)
+    # GT must never contain ruby markup!
+    assert any("<ruby>" in ln for ln in r_lines)
+    assert all("<ruby>" not in ln and "<rt>" not in ln for ln in gt_lines)
+    assert rb_params["raw_scan_hard"] is False
+    img, _ = r.render(r_lines, override_css_params=rb_params)
+    assert min(img.shape[:2]) >= 120
+
+    hs_lines, hs_params = build_hard_scan_sample(rng, corpus, FONT, is_drawable, real_exclam=exclam)
+    assert hs_params["hard_scan"] is True
+    img, _ = r.render(hs_lines, override_css_params=hs_params)
+    assert min(img.shape[:2]) >= 32
+

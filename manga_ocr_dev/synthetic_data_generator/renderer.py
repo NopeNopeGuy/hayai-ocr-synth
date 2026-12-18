@@ -27,16 +27,20 @@ from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from manga_ocr_dev.env import ASSETS_PATH, BACKGROUND_ANIMETEXT_DIR, BACKGROUND_DIR
 from manga_ocr_dev.synthetic_data_generator.edgecases import (
+    BUBBLE_STYLES,
     CLEAN_BG_MIN_EFFECTIVE_FONT,
+    NATIVE_ALT_BUBBLE_STYLE_PROB,
     NATIVE_CLEAN_BG_PROB,
     NATIVE_DENSE_MIN_EFFECTIVE_FONT,
     NATIVE_HARD_MANGA_BG_PROB,
     NATIVE_RAW_SCAN_PROB,
+    NATIVE_TRANSLUCENT_BUBBLE_PROB,
     VOICING_MARKS,
     apply_hard_warps_bgr,
     degrade_clean_page_bgr,
     degrade_raw_manga_crop_bgr,
     draw_attached_voicing_char,
+    draw_bubble_shape_bgra,
     is_attached_voicing_cluster,
     make_hard_manga_background,
     render_clean_background,
@@ -1066,6 +1070,8 @@ class Renderer:
             clean_bleedthrough=bool(params.get("clean_bleedthrough", False)),
             hard_manga_bg=hard_manga_bg,
             no_invert=bool(params.get("no_invert", False)),
+            bubble_style=params.get("bubble_style"),
+            bubble_alpha=params.get("bubble_alpha"),
         )
         trunc_p = float(params.get("trunc_prob", TRUNC_PROB))
         if not clean_bg and not draw_bubble and np.random.rand() < trunc_p and min(img.shape[:2]) > 24:
@@ -1124,7 +1130,15 @@ class Renderer:
             img = degrade_clean_page_bgr(img, effective_font=effective_font, scan_model_fn=_scan_model_bgr)
         else:
             raw_scan = params.get("raw_scan_hard", None)
-            use_raw_scan = bool(raw_scan) if raw_scan is not None else (effective_font >= 24.0 and np.random.rand() < NATIVE_RAW_SCAN_PROB)
+            has_ruby_markup = any("<ruby>" in ln for ln in lines)
+            if raw_scan is not None:
+                use_raw_scan = bool(raw_scan)
+            else:
+                use_raw_scan = (
+                    (not has_ruby_markup)
+                    and effective_font >= 24.0
+                    and np.random.rand() < NATIVE_RAW_SCAN_PROB
+                )
             if use_raw_scan:
                 img = degrade_raw_manga_crop_bgr(
                     img, is_color=is_color, max_output_aspect=MAX_OUTPUT_ASPECT, scan_model_fn=_scan_model_bgr
@@ -1183,7 +1197,10 @@ class Renderer:
         bg_rgba = _normalize_color(params.get("background_color", "transparent"), "transparent")
 
         irregular = bool(params.get("irregular", False)) and not sfx
+        dialogue_wave = float(params.get("dialogue_wave", 0.0) or 0.0)
         pad = max(stroke_size, 3 * shadow_size, 2 if params.get("hollow") else 0, 0) + MIN_PAD
+        if dialogue_wave > 1e-4:
+            pad += math.ceil(abs(dialogue_wave) * font_size * 1.4)
 
         skip_tofu = bool(params.pop("_skip_tofu_check", False))
         parsed = [_parse_line(line) for line in lines]
@@ -1242,6 +1259,7 @@ class Renderer:
                 rotate=float(params.get("rotate", ROTATE_DEG)),
                 small_kana=bool(params.get("small_kana", True)),
                 taper_end_prob=float(params.get("taper_end_prob", 0.0)),
+                dialogue_wave=dialogue_wave,
             )
         else:
             ruby_size = max(8, round(font_size * RUBY_SCALE))
@@ -1260,6 +1278,7 @@ class Renderer:
                 margin=BODY_MARGIN,
                 pad=pad,
                 text_align=str(params.get("text_align", "left")),
+                dialogue_wave=float(params.get("dialogue_wave", 0.0) or 0.0),
             )
 
         base = Image.new("RGBA", (width, height), bg_rgba)
@@ -1501,6 +1520,7 @@ class Renderer:
         margin,
         pad,
         text_align="left",
+        dialogue_wave=0.0,
     ):
         pitch_base = round(font_size * (1.0 + line_height))
         ops = []
@@ -1676,6 +1696,22 @@ class Renderer:
                     op["line"] = li
                 slot_top += pitch
 
+        if dialogue_wave > 1e-4 and ops:
+            wave_amp = float(dialogue_wave) * font_size
+            for li in range(len(parsed)):
+                phase = float(np.random.uniform(0.0, 2.0 * math.pi))
+                freq = float(np.random.uniform(0.55, 1.35))
+                line_ops = [o for o in ops if o.get("line") == li]
+                n_lo = max(1, len(line_ops))
+                for k, op in enumerate(line_ops):
+                    t = k / float(n_lo)
+                    off = math.sin(2.0 * math.pi * freq * t + phase) * wave_amp
+                    jit = float(np.random.uniform(-0.35, 0.35)) * wave_amp
+                    if vertical:
+                        op["cx"] += off + jit
+                    else:
+                        op["cy"] += off + jit
+
         return width, height, ops
 
     @staticmethod
@@ -1699,6 +1735,7 @@ class Renderer:
         rotate=ROTATE_DEG,
         small_kana=True,
         taper_end_prob=0.0,
+        dialogue_wave=0.0,
     ):
         n_lines = len(parsed)
         line_scales = [float(np.random.uniform(line_scale_min, line_scale_max)) for _ in range(n_lines)]
@@ -1958,6 +1995,22 @@ class Renderer:
                 for op in ops[op_start:]:
                     op["line"] = li
                 slot_top += pitch
+
+        if dialogue_wave > 1e-4 and ops:
+            wave_amp = float(dialogue_wave) * font_size
+            for li in range(len(parsed)):
+                phase = float(np.random.uniform(0.0, 2.0 * math.pi))
+                freq = float(np.random.uniform(0.55, 1.35))
+                line_ops = [o for o in ops if o.get("line") == li]
+                n_lo = max(1, len(line_ops))
+                for k, op in enumerate(line_ops):
+                    t = k / float(n_lo)
+                    off = math.sin(2.0 * math.pi * freq * t + phase) * wave_amp
+                    jit = float(np.random.uniform(-0.35, 0.35)) * wave_amp
+                    if vertical:
+                        op["cx"] += off + jit
+                    else:
+                        op["cy"] += off + jit
 
         return width, height, ops
 
@@ -2673,6 +2726,8 @@ class Renderer:
         clean_bleedthrough=False,
         hard_manga_bg=False,
         no_invert=False,
+        bubble_style=None,
+        bubble_alpha=None,
     ):
         if clean_bg:
             out, ink_box, quality = render_clean_background(
@@ -2708,6 +2763,7 @@ class Renderer:
         chromatic_ink = self._ink_is_chromatic_bgra(img)
 
         fill_mode, fill_bgr, contour_bgr = "white", (255, 255, 255), (0, 0, 0)
+        chosen_style = "round"
         if draw_bubble:
             edge_lum, _ = self._ink_edge(img)
             edge_lum = 0.0 if edge_lum is None else edge_lum
@@ -2764,31 +2820,62 @@ class Renderer:
 
             bubble_fill_color = (*fill_bgr, 255)
             bubble_contour_color = (*contour_bgr, 255)
-            bubble = np.zeros((img.shape[0], img.shape[1], 4), dtype=np.uint8)
-            bubble = rounded_rectangle(
-                bubble,
-                (xmin, ymin),
-                (xmax, ymax),
-                radius=radius,
-                color=bubble_fill_color,
-                thickness=-1,
-            )
-            bubble = rounded_rectangle(
-                bubble,
-                (xmin, ymin),
-                (xmax, ymax),
-                radius=radius,
-                color=bubble_contour_color,
-                thickness=thickness,
-            )
+            if bubble_style is None:
+                if np.random.rand() < NATIVE_ALT_BUBBLE_STYLE_PROB:
+                    chosen_style = str(np.random.choice(("shout", "thought", "whisper", "tremble")))
+                else:
+                    chosen_style = "round"
+            else:
+                chosen_style = str(bubble_style).lower()
+                if chosen_style not in BUBBLE_STYLES:
+                    chosen_style = "round"
 
-            if np.random.rand() < 0.8:
-                bubble = _elastic_warp_bgra(bubble, float(alpha), float(sigma))
+            if bubble_alpha is None:
+                b_alpha = (
+                    float(np.random.uniform(0.64, 0.88))
+                    if np.random.rand() < NATIVE_TRANSLUCENT_BUBBLE_PROB
+                    else 1.0
+                )
+            else:
+                b_alpha = float(np.clip(bubble_alpha, 0.45, 1.0))
+
+            if chosen_style == "round":
+                bubble = np.zeros((img.shape[0], img.shape[1], 4), dtype=np.uint8)
+                bubble = rounded_rectangle(
+                    bubble,
+                    (xmin, ymin),
+                    (xmax, ymax),
+                    radius=radius,
+                    color=bubble_fill_color,
+                    thickness=-1,
+                )
+                bubble = rounded_rectangle(
+                    bubble,
+                    (xmin, ymin),
+                    (xmax, ymax),
+                    radius=radius,
+                    color=bubble_contour_color,
+                    thickness=thickness,
+                )
+                if np.random.rand() < 0.8:
+                    bubble = _elastic_warp_bgra(bubble, float(alpha), float(sigma))
+            else:
+                bubble = draw_bubble_shape_bgra(
+                    img.shape[:2],
+                    (xmin, ymin, xmax, ymax),
+                    chosen_style,
+                    bubble_fill_color,
+                    bubble_contour_color,
+                    int(thickness),
+                )
 
             if fill_mode == "tone":
                 dots = _screentone(bubble.shape[0], bubble.shape[1])
                 shade = 1.0 - np.random.uniform(0.15, 0.45) * dots
                 bubble[:, :, :3] = (bubble[:, :, :3].astype(np.float32) * shade[..., None]).astype(np.uint8)
+
+            if b_alpha < 0.999:
+                bubble[:, :, 3] = (bubble[:, :, 3].astype(np.float32) * np.float32(b_alpha)).astype(np.uint8)
 
             background = blend(bubble, background)
 
@@ -2807,10 +2894,19 @@ class Renderer:
         if tight:
             return _result(img)
 
-        ymin = m0 - int(min(img.shape[:2]) * np.random.uniform(0.01, 0.2))
-        ymax = img.shape[0] - m0 + int(min(img.shape[:2]) * np.random.uniform(0.01, 0.2))
-        xmin = m0 - int(min(img.shape[:2]) * np.random.uniform(0.01, 0.2))
-        xmax = img.shape[1] - m0 + int(min(img.shape[:2]) * np.random.uniform(0.01, 0.2))
+        if draw_bubble and chosen_style != "round":
+            # Keep non-round bubble contours (shout spikes, thought cloud, dashed whisper, tremble) visible in frame!
+            pad_keep_y = max(10, int(m0 * np.random.uniform(0.62, 0.90)))
+            pad_keep_x = max(12, int(m0 * np.random.uniform(0.68, 0.94)))
+            ymin = m0 - pad_keep_y
+            ymax = img.shape[0] - m0 + pad_keep_y
+            xmin = m0 - pad_keep_x
+            xmax = img.shape[1] - m0 + pad_keep_x
+        else:
+            ymin = m0 - int(min(img.shape[:2]) * np.random.uniform(0.01, 0.2))
+            ymax = img.shape[0] - m0 + int(min(img.shape[:2]) * np.random.uniform(0.01, 0.2))
+            xmin = m0 - int(min(img.shape[:2]) * np.random.uniform(0.01, 0.2))
+            xmax = img.shape[1] - m0 + int(min(img.shape[:2]) * np.random.uniform(0.01, 0.2))
         ymin = max(0, ymin)
         xmin = max(0, xmin)
         ymax = min(img.shape[0], ymax)
