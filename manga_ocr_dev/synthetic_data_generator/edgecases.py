@@ -33,6 +33,12 @@ HANDAKUTEN_MARKS = frozenset("\u309a\u309c\uff9f")
 NATIVE_CLEAN_BG_PROB = 0.08
 NATIVE_HARD_MANGA_BG_PROB = 0.35
 NATIVE_RAW_SCAN_PROB = 0.25
+NATIVE_DENSE_MIN_EFFECTIVE_FONT = 10.5
+NATIVE_PERSPECTIVE_PROB = 0.22
+NATIVE_CURVE_PROB = 0.14
+NATIVE_GUTTER_SHADOW_PROB = 0.14
+NATIVE_MOTION_BLUR_PROB = 0.06
+NATIVE_SPIKY_BORDER_PROB = 0.06
 
 
 # -----------------------------------------------------------------------------
@@ -541,6 +547,611 @@ def degrade_raw_manga_crop_bgr(img, *, is_color: bool, max_output_aspect: float,
     return out
 
 
+# -----------------------------------------------------------------------------
+# Hard geometric warps (perspective, page curl, wave, tilt) & border artifacts
+# -----------------------------------------------------------------------------
+_PERSP_MODES = ("keystone", "tilt", "trapezoid", "extreme")
+_CURVE_MODES = ("curl_x", "curl_y", "barrel", "pincushion", "wave")
+_VOWEL_ELONG_MAP = {
+    "あ": "あ", "か": "あ", "が": "あ", "さ": "あ", "ざ": "あ", "た": "あ", "だ": "あ",
+    "な": "あ", "は": "あ", "ば": "あ", "ぱ": "あ", "ま": "あ", "や": "あ", "ら": "あ", "わ": "あ",
+    "い": "い", "き": "い", "ぎ": "い", "し": "い", "じ": "い", "ち": "い", "ぢ": "い",
+    "に": "い", "ひ": "い", "び": "い", "ぴ": "い", "み": "い", "り": "い",
+    "う": "う", "く": "う", "ぐ": "う", "す": "う", "ず": "う", "つ": "う", "づ": "う",
+    "ぬ": "う", "ふ": "う", "ぶ": "う", "ぷ": "う", "む": "う", "ゆ": "う", "る": "う",
+    "え": "え", "け": "え", "げ": "え", "せ": "え", "ぜ": "え", "て": "え", "で": "え",
+    "ね": "え", "へ": "え", "べ": "え", "ぺ": "え", "め": "え", "れ": "え",
+    "お": "お", "こ": "お", "ご": "お", "そ": "お", "ぞ": "お", "と": "お", "ど": "お",
+    "の": "お", "ほ": "お", "ぼ": "お", "ぽ": "お", "も": "お", "よ": "お", "ろ": "お", "を": "お",
+    "ぁ": "あ", "ぃ": "い", "ぅ": "う", "ぇ": "え", "ぉ": "お",
+    "ア": "ア", "イ": "イ", "ウ": "ウ", "エ": "エ", "オ": "オ", "ー": "ー", "！": "！", "!": "!",
+}
+
+
+def _border_fill_value(img):
+    """Estimate natural border fill color from the outer perimeter pixels."""
+    if img.ndim == 2:
+        edges = np.concatenate([img[0, :], img[-1, :], img[:, 0], img[:, -1]])
+        return int(np.median(edges))
+    edges = np.concatenate([img[0, :, :], img[-1, :, :], img[:, 0, :], img[:, -1, :]], axis=0)
+    med = np.median(edges, axis=0)
+    return tuple(int(v) for v in med)
+
+
+def _as_rng(rng):
+    return rng if rng is not None else np.random
+
+
+def _rand_float(rng, lo: float, hi: float) -> float:
+    return float(rng.uniform(lo, hi))
+
+
+def _rand_bool(rng, p: float) -> bool:
+    if hasattr(rng, "random"):
+        return bool(rng.random() < p)
+    return bool(rng.rand() < p)
+
+
+def _rand_int(rng, lo: int, hi: int) -> int:
+    if hasattr(rng, "integers"):
+        return int(rng.integers(lo, hi))
+    return int(rng.randint(lo, hi))
+
+
+def _rand_choice(rng, seq, p=None):
+    if p is not None:
+        return seq[int(rng.choice(len(seq), p=p))]
+    return seq[int(rng.integers(0, len(seq)) if hasattr(rng, "integers") else rng.randint(0, len(seq)))]
+
+
+def rotate_crop_bgr(img, angle_deg: float, *, border_mode: int = cv2.BORDER_REPLICATE, border_value=None):
+    """Rotate image while expanding canvas so no text corner is clipped."""
+    ang = float(angle_deg)
+    if abs(ang) < 0.05:
+        return img
+    h, w = img.shape[:2]
+    cx, cy = w / 2.0, h / 2.0
+    M = cv2.getRotationMatrix2D((cx, cy), ang, 1.0)
+    cos_a = abs(M[0, 0])
+    sin_a = abs(M[0, 1])
+    nw = max(w, int(math.ceil(h * sin_a + w * cos_a)))
+    nh = max(h, int(math.ceil(h * cos_a + w * sin_a)))
+    # Cap extreme expansion on long strips
+    cap_scale = 1.65
+    if max(nw / max(1, w), nh / max(1, h)) > cap_scale:
+        s = cap_scale / max(nw / max(1, w), nh / max(1, h))
+        M[0, 0] *= s
+        M[0, 1] *= s
+        M[1, 0] *= s
+        M[1, 1] *= s
+        nw = int(math.ceil(nw * s))
+        nh = int(math.ceil(nh * s))
+    M[0, 2] += nw / 2.0 - cx
+    M[1, 2] += nh / 2.0 - cy
+    kw = {"flags": cv2.INTER_LINEAR, "borderMode": border_mode}
+    if border_mode == cv2.BORDER_CONSTANT:
+        kw["borderValue"] = _border_fill_value(img) if border_value is None else border_value
+    return cv2.warpAffine(img, M, (nw, nh), **kw)
+
+
+def warp_perspective_bgr(
+    img,
+    strength: float | None = None,
+    *,
+    mode: str = "auto",
+    border_mode: int | None = None,
+    border_value=None,
+    rng=None,
+):
+    """Apply realistic 4-corner homography / perspective distortion without clipping text.
+
+    Modes: ``keystone`` (foreshortened top/bottom or left/right), ``tilt`` (3D plane tilt),
+    ``trapezoid`` (angled trapezoid), ``extreme`` (strong combined quad warp).
+    """
+    rng = _as_rng(rng)
+    h, w = img.shape[:2]
+    if min(h, w) < 16:
+        return img
+
+    chosen = str(mode).lower()
+    if chosen == "auto" or chosen not in _PERSP_MODES:
+        chosen = _rand_choice(rng, _PERSP_MODES, p=[0.35, 0.30, 0.25, 0.10])
+
+    if strength is None:
+        if chosen == "extreme":
+            s = _rand_float(rng, 0.22, 0.36)
+        else:
+            s = _rand_float(rng, 0.08, 0.22)
+    else:
+        s = float(np.clip(strength, 0.0, 0.42))
+    if s < 1e-3:
+        return img
+
+    # Base corners: TL, TR, BR, BL
+    src = np.array([[0.0, 0.0], [w - 1.0, 0.0], [w - 1.0, h - 1.0], [0.0, h - 1.0]], dtype=np.float32)
+    dst = src.copy()
+
+    # Use short-side-aware displacement so thin strips don't collapse to slivers
+    dx_scale = w * s
+    dy_scale = h * s
+
+    if chosen == "keystone":
+        if _rand_bool(rng, 0.5):
+            # Narrow top or bottom edge (looking down/up at manga page)
+            inset = dx_scale * _rand_float(rng, 0.45, 1.0)
+            if _rand_bool(rng, 0.5):
+                dst[0, 0] += inset
+                dst[1, 0] -= inset
+                # slight vertical squash
+                dst[0, 1] += dy_scale * 0.25
+                dst[1, 1] += dy_scale * 0.25
+            else:
+                dst[3, 0] += inset
+                dst[2, 0] -= inset
+                dst[3, 1] -= dy_scale * 0.25
+                dst[2, 1] -= dy_scale * 0.25
+        else:
+            # Narrow left or right edge (reading page at side angle)
+            inset = dy_scale * _rand_float(rng, 0.45, 1.0)
+            if _rand_bool(rng, 0.5):
+                dst[0, 1] += inset
+                dst[3, 1] -= inset
+                dst[0, 0] += dx_scale * 0.25
+                dst[3, 0] += dx_scale * 0.25
+            else:
+                dst[1, 1] += inset
+                dst[2, 1] -= inset
+                dst[1, 0] -= dx_scale * 0.25
+                dst[2, 0] -= dx_scale * 0.25
+    elif chosen == "tilt":
+        # Skew + mild foreshortening simulating handheld photo plane tilt
+        sx = dx_scale * _rand_float(rng, 0.3, 0.85) * (1.0 if _rand_bool(rng, 0.5) else -1.0)
+        sy = dy_scale * _rand_float(rng, 0.2, 0.7) * (1.0 if _rand_bool(rng, 0.5) else -1.0)
+        dst[0] += (sx * 0.7, sy * 0.5)
+        dst[1] += (sx * 0.2, -sy * 0.5)
+        dst[2] += (-sx * 0.7, -sy * 0.2)
+        dst[3] += (-sx * 0.2, sy * 0.6)
+    elif chosen == "trapezoid":
+        # One side stretched vertically/horizontally
+        jitter = np.array(
+            [
+                [_rand_float(rng, -0.35, 0.65) * dx_scale, _rand_float(rng, -0.35, 0.65) * dy_scale],
+                [_rand_float(rng, -0.65, 0.35) * dx_scale, _rand_float(rng, -0.35, 0.65) * dy_scale],
+                [_rand_float(rng, -0.65, 0.35) * dx_scale, _rand_float(rng, -0.65, 0.35) * dy_scale],
+                [_rand_float(rng, -0.35, 0.65) * dx_scale, _rand_float(rng, -0.65, 0.35) * dy_scale],
+            ],
+            dtype=np.float32,
+        )
+        dst += jitter
+    else:  # extreme
+        jitter = np.array(
+            [
+                [_rand_float(rng, -0.25, 0.90) * dx_scale, _rand_float(rng, -0.25, 0.85) * dy_scale],
+                [_rand_float(rng, -0.90, 0.25) * dx_scale, _rand_float(rng, -0.25, 0.85) * dy_scale],
+                [_rand_float(rng, -0.90, 0.25) * dx_scale, _rand_float(rng, -0.85, 0.25) * dy_scale],
+                [_rand_float(rng, -0.25, 0.90) * dx_scale, _rand_float(rng, -0.85, 0.25) * dy_scale],
+            ],
+            dtype=np.float32,
+        )
+        dst += jitter
+
+    # Shift dst to positive coordinates and fit the entire warped quad without clipping
+    min_xy = dst.min(axis=0)
+    dst -= min_xy
+    max_xy = dst.max(axis=0)
+    nw = max(16, int(math.ceil(max_xy[0])) + 1)
+    nh = max(16, int(math.ceil(max_xy[1])) + 1)
+
+    # Cap expansion so extreme warps don't explode memory
+    max_scale = 1.55
+    if nw > w * max_scale or nh > h * max_scale:
+        sc = min(w * max_scale / nw, h * max_scale / nh)
+        dst *= sc
+        nw = max(16, int(math.ceil(dst[:, 0].max())) + 1)
+        nh = max(16, int(math.ceil(dst[:, 1].max())) + 1)
+
+    # Guard against degenerate/self-intersecting quads (minimum edge lengths)
+    top_w = float(np.linalg.norm(dst[1] - dst[0]))
+    bot_w = float(np.linalg.norm(dst[2] - dst[3]))
+    left_h = float(np.linalg.norm(dst[3] - dst[0]))
+    right_h = float(np.linalg.norm(dst[2] - dst[1]))
+    if min(top_w, bot_w) < w * 0.28 or min(left_h, right_h) < h * 0.28:
+        return img
+
+    M = cv2.getPerspectiveTransform(src, dst)
+    if border_mode is None:
+        border_mode = cv2.BORDER_CONSTANT if _rand_bool(rng, 0.78) else cv2.BORDER_REPLICATE
+    kw = {"flags": cv2.INTER_LINEAR, "borderMode": border_mode}
+    if border_mode == cv2.BORDER_CONSTANT:
+        kw["borderValue"] = _border_fill_value(img) if border_value is None else border_value
+    return cv2.warpPerspective(img, M, (nw, nh), **kw)
+
+
+def warp_curved_bgr(
+    img,
+    strength: float | None = None,
+    *,
+    mode: str = "auto",
+    border_mode: int = cv2.BORDER_REPLICATE,
+    border_value=None,
+    rng=None,
+):
+    """Apply smooth curved page-curl, barrel/pincushion, or wave remap using cv2.remap."""
+    rng = _as_rng(rng)
+    h, w = img.shape[:2]
+    if min(h, w) < 24:
+        return img
+
+    chosen = str(mode).lower()
+    if chosen == "auto" or chosen not in _CURVE_MODES:
+        chosen = _rand_choice(rng, _CURVE_MODES, p=[0.30, 0.20, 0.20, 0.12, 0.18])
+
+    s = float(np.clip(strength if strength is not None else _rand_float(rng, 0.04, 0.14), 0.0, 0.28))
+    if s < 1e-3:
+        return img
+
+    sign = 1.0 if _rand_bool(rng, 0.5) else -1.0
+    xs = np.linspace(-1.0, 1.0, w, dtype=np.float32)
+    ys = np.linspace(-1.0, 1.0, h, dtype=np.float32)
+
+    if chosen == "curl_x":
+        # Vertical columns bow smoothly left/right like a bound manga page near the gutter
+        dx = sign * s * (1.0 - ys * ys) * (w * 0.5)
+        map_x = (np.arange(w, dtype=np.float32)[None, :] + dx[:, None]).astype(np.float32)
+        map_y = np.broadcast_to(np.arange(h, dtype=np.float32)[:, None], (h, w)).copy()
+    elif chosen == "curl_y":
+        dy = sign * s * (1.0 - xs * xs) * (h * 0.5)
+        map_x = np.broadcast_to(np.arange(w, dtype=np.float32)[None, :], (h, w)).copy()
+        map_y = (np.arange(h, dtype=np.float32)[:, None] + dy[None, :]).astype(np.float32)
+    elif chosen in ("barrel", "pincushion"):
+        k = (s * 1.6) if chosen == "barrel" else (-s * 1.3)
+        xx = xs[None, :]
+        yy = ys[:, None]
+        r2 = xx * xx + yy * yy
+        factor = 1.0 + k * r2
+        map_x = ((xx * factor + 1.0) * 0.5 * (w - 1)).astype(np.float32)
+        map_y = ((yy * factor + 1.0) * 0.5 * (h - 1)).astype(np.float32)
+    else:  # wave
+        freq = _rand_float(rng, 0.75, 1.85)
+        phase = _rand_float(rng, 0.0, 2.0 * math.pi)
+        if _rand_bool(rng, 0.65):
+            dx = np.sin(ys * math.pi * freq + phase) * (s * w * 0.28)
+            map_x = (np.arange(w, dtype=np.float32)[None, :] + dx[:, None]).astype(np.float32)
+            map_y = np.broadcast_to(np.arange(h, dtype=np.float32)[:, None], (h, w)).copy()
+        else:
+            dy = np.sin(xs * math.pi * freq + phase) * (s * h * 0.28)
+            map_x = np.broadcast_to(np.arange(w, dtype=np.float32)[None, :], (h, w)).copy()
+            map_y = (np.arange(h, dtype=np.float32)[:, None] + dy[None, :]).astype(np.float32)
+
+    kw = {"interpolation": cv2.INTER_LINEAR, "borderMode": border_mode}
+    if border_mode == cv2.BORDER_CONSTANT:
+        kw["borderValue"] = _border_fill_value(img) if border_value is None else border_value
+    return cv2.remap(img, map_x, map_y, **kw)
+
+
+def draw_spiky_bubble_edge_bgr(img, *, rng=None, ink_color=None, bg_color=None, ink_box=None):
+    """Draw organic spiky/lobed manga bubble edges encroaching on corners & margins.
+
+    Strictly non-glyph geometric shapes (never draws letters or numbers).
+    When ``ink_box=(x0, y0, x1, y1)`` is supplied, spikes stay outside the text box
+    so they frame the crop tightly without ever obliterating corner glyphs.
+    """
+    rng = _as_rng(rng)
+    out = img.copy()
+    h, w = out.shape[:2]
+    if min(h, w) < 40:
+        return out
+
+    is_gray = out.ndim == 2
+    border_val = _border_fill_value(out)
+    border_lum = (
+        float(border_val)
+        if is_gray
+        else float(0.114 * border_val[0] + 0.587 * border_val[1] + 0.299 * border_val[2])
+    )
+    is_dark_bg = border_lum < 120.0
+
+    if ink_color is None:
+        v = _rand_int(rng, 225, 255) if is_dark_bg else _rand_int(rng, 0, 28)
+        ink_col = v if is_gray else (v, v, v)
+    else:
+        ink_col = ink_color
+    if bg_color is None:
+        bv = _rand_int(rng, 10, 32) if is_dark_bg else 255
+        fill_col = bv if is_gray else (bv, bv, bv)
+    else:
+        fill_col = bg_color
+
+    # Determine safe corner padding outside ink_box (or pad canvas slightly if text hugs the edge)
+    safe_margin = max(14, int(round(min(h, w) * _rand_float(rng, 0.045, 0.075))))
+    if ink_box is not None:
+        bx0, by0, bx1, by1 = (int(v) for v in ink_box)
+        pad_l = max(0, safe_margin - bx0)
+        pad_t = max(0, safe_margin - by0)
+        pad_r = max(0, safe_margin - (w - bx1))
+        pad_b = max(0, safe_margin - (h - by1))
+        if pad_l or pad_t or pad_r or pad_b:
+            out = cv2.copyMakeBorder(
+                out, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_CONSTANT, value=fill_col
+            )
+            h, w = out.shape[:2]
+            bx0 += pad_l
+            bx1 += pad_l
+            by0 += pad_t
+            by1 += pad_t
+        max_x_l, max_x_r = max(6, bx0 - 2), max(6, w - bx1 - 2)
+        max_y_t, max_y_b = max(6, by0 - 2), max(6, h - by1 - 2)
+    else:
+        max_x_l = max_x_r = max_y_t = max_y_b = max(8, int(min(h, w) * 0.06))
+
+    th = max(2, int(round(min(h, w) * _rand_float(rng, 0.005, 0.011))))
+    margin_pad = th + 2
+    max_x_l = max_x_l - margin_pad if ink_box is not None else max_x_l
+    max_x_r = max_x_r - margin_pad if ink_box is not None else max_x_r
+    max_y_t = max_y_t - margin_pad if ink_box is not None else max_y_t
+    max_y_b = max_y_b - margin_pad if ink_box is not None else max_y_b
+    corners = _rand_int(rng, 2, 5)
+    chosen_corners = [0, 1, 2, 3]
+    if hasattr(rng, "permutation"):
+        chosen_corners = list(rng.permutation(chosen_corners)[:corners])
+    else:
+        rng.shuffle(chosen_corners)
+        chosen_corners = chosen_corners[:corners]
+
+    do_hatch = _rand_bool(rng, 0.65)
+    for c_idx in chosen_corners:
+        cx0 = 0.0 if c_idx in (0, 3) else float(w - 1)
+        cy0 = 0.0 if c_idx in (0, 1) else float(h - 1)
+        sx = 1.0 if c_idx in (0, 3) else -1.0
+        sy = 1.0 if c_idx in (0, 1) else -1.0
+        corner_max_x = max_x_l if c_idx in (0, 3) else max_x_r
+        corner_max_y = max_y_t if c_idx in (0, 1) else max_y_b
+        # Spikes can stretch dramatically along the outer edge while keeping inward depth outside the text box!
+        span_x = min(w * _rand_float(rng, 0.14, 0.28), max(corner_max_x * 2.2, 24.0))
+        span_y = min(h * _rand_float(rng, 0.14, 0.28), max(corner_max_y * 2.2, 24.0))
+        n_lobes = _rand_int(rng, 3, 7)
+        pts = [(int(cx0), int(cy0))]
+        for k in range(n_lobes * 2 + 1):
+            t = k / float(n_lobes * 2)
+            ang = t * (math.pi * 0.5)
+            rad = _rand_float(rng, 0.72, 1.15) if (k % 2 == 0) else _rand_float(rng, 0.30, 0.56)
+            dx = math.cos(ang) * span_x * rad
+            dy = math.sin(ang) * span_y * rad
+            # Keep the entire lobe (including AA stroke width) outside the ink_box!
+            if ink_box is not None and dx > corner_max_x and dy > corner_max_y:
+                if dx / max(1.0, corner_max_x) < dy / max(1.0, corner_max_y):
+                    dx = max(0.0, corner_max_x * _rand_float(rng, 0.60, 0.96))
+                else:
+                    dy = max(0.0, corner_max_y * _rand_float(rng, 0.60, 0.96))
+            px = cx0 + sx * dx
+            py = cy0 + sy * dy
+            pts.append((int(np.clip(px, 0, w - 1)), int(np.clip(py, 0, h - 1))))
+        poly = np.array(pts, dtype=np.int32)
+        if ink_box is not None:
+            # Draw onto a corner mask and punch out ink_box so connecting segments can never clip glyphs
+            lobe_layer = out.copy()
+            cv2.fillPoly(lobe_layer, [poly], fill_col)
+            if do_hatch:
+                mask = np.zeros((h, w), dtype=np.uint8)
+                cv2.fillPoly(mask, [poly], 255)
+                x0, y0, bw, bh = cv2.boundingRect(mask)
+                step = max(4, th * 2 + 2)
+                hatch = np.zeros_like(mask)
+                for off in range(-bh, bw + bh, step):
+                    cv2.line(hatch, (x0 + off, y0), (x0 + off - bh, y0 + bh), 255, max(1, th // 2))
+                lobe_layer[(mask > 0) & (hatch > 0)] = ink_col
+            cv2.polylines(lobe_layer, [poly], True, ink_col, th, lineType=cv2.LINE_AA)
+            lobe_layer[by0:by1, bx0:bx1] = out[by0:by1, bx0:bx1]
+            out = lobe_layer
+        else:
+            cv2.fillPoly(out, [poly], fill_col)
+            if do_hatch:
+                mask = np.zeros((h, w), dtype=np.uint8)
+                cv2.fillPoly(mask, [poly], 255)
+                x0, y0, bw, bh = cv2.boundingRect(mask)
+                step = max(4, th * 2 + 2)
+                hatch = np.zeros_like(mask)
+                for off in range(-bh, bw + bh, step):
+                    cv2.line(hatch, (x0 + off, y0), (x0 + off - bh, y0 + bh), 255, max(1, th // 2))
+                out[(mask > 0) & (hatch > 0)] = ink_col
+            cv2.polylines(out, [poly], True, ink_col, th, lineType=cv2.LINE_AA)
+    return out
+
+
+def draw_frame_border_bgr(img, *, rng=None):
+    """Draw thin detector/margin border lines or panel rules along crop edges."""
+    rng = _as_rng(rng)
+    out = img.copy()
+    h, w = out.shape[:2]
+    is_gray = out.ndim == 2
+    if not is_gray and _rand_bool(rng, 0.45):
+        # Thin colored crop/box margin (e.g. pink/red/blue/gray)
+        col = _rand_choice(rng, [(180, 140, 240), (140, 140, 235), (210, 175, 130), (160, 160, 160)])
+        th = 1 if min(h, w) < 300 else _rand_int(rng, 1, 3)
+        pad = _rand_int(rng, 1, max(3, min(h, w) // 40))
+        cv2.rectangle(out, (pad, pad), (w - 1 - pad, h - 1 - pad), col, th)
+    else:
+        v = _rand_int(rng, 0, 50)
+        col = v if is_gray else (v, v, v)
+        th = max(1, _rand_int(rng, 1, max(2, min(h, w) // 90)))
+        if _rand_bool(rng, 0.55):
+            pad = _rand_int(rng, 0, max(2, min(h, w) // 45))
+            cv2.rectangle(out, (pad, pad), (w - 1 - pad, h - 1 - pad), col, th)
+        else:
+            # 1-2 panel rule lines touching edges
+            sides = _rand_int(rng, 1, 3)
+            for s in range(sides):
+                side = _rand_int(rng, 0, 4)
+                off = _rand_int(rng, 0, max(2, min(h, w) // 45))
+                if side == 0:
+                    cv2.line(out, (0, off), (w - 1, off), col, th)
+                elif side == 1:
+                    cv2.line(out, (0, h - 1 - off), (w - 1, h - 1 - off), col, th)
+                elif side == 2:
+                    cv2.line(out, (off, 0), (off, h - 1), col, th)
+                else:
+                    cv2.line(out, (w - 1 - off, 0), (w - 1 - off, h - 1), col, th)
+    return out
+
+
+def apply_gutter_shadow_bgr(img, strength: float | None = None, *, rng=None):
+    """Apply directional book-spine / uneven lighting shadow gradient across the crop."""
+    rng = _as_rng(rng)
+    h, w = img.shape[:2]
+    s = float(np.clip(strength if strength is not None else _rand_float(rng, 0.14, 0.42), 0.0, 0.65))
+    if s < 1e-3:
+        return img
+    side = _rand_int(rng, 0, 4)
+    if side in (0, 1):
+        t = np.linspace(0.0, 1.0, w, dtype=np.float32)
+        if side == 1:
+            t = 1.0 - t
+        falloff = np.power(np.clip(1.0 - t * _rand_float(rng, 1.4, 2.8), 0.0, 1.0), _rand_float(rng, 1.3, 2.6))
+        shade = (1.0 - s * falloff)[None, :]
+    else:
+        t = np.linspace(0.0, 1.0, h, dtype=np.float32)
+        if side == 3:
+            t = 1.0 - t
+        falloff = np.power(np.clip(1.0 - t * _rand_float(rng, 1.4, 2.8), 0.0, 1.0), _rand_float(rng, 1.3, 2.6))
+        shade = (1.0 - s * falloff)[:, None]
+    if img.ndim == 3:
+        out = img.astype(np.float32) * shade[..., None]
+    else:
+        out = img.astype(np.float32) * shade
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def apply_motion_blur_bgr(img, ksize: int | None = None, angle_deg: float | None = None, *, rng=None):
+    """Apply mild-to-moderate directional linear motion blur."""
+    rng = _as_rng(rng)
+    k = int(ksize) if ksize is not None else _rand_choice(rng, (3, 5, 7))
+    if k < 3:
+        return img
+    if k % 2 == 0:
+        k += 1
+    ang = float(angle_deg) if angle_deg is not None else _rand_float(rng, 0.0, 180.0)
+    kernel = np.zeros((k, k), dtype=np.float32)
+    kernel[k // 2, :] = 1.0
+    M = cv2.getRotationMatrix2D((k / 2.0 - 0.5, k / 2.0 - 0.5), ang, 1.0)
+    kernel = cv2.warpAffine(kernel, M, (k, k))
+    s = float(kernel.sum())
+    if s > 1e-6:
+        kernel /= s
+    return cv2.filter2D(img, -1, kernel, borderType=cv2.BORDER_REPLICATE)
+
+
+def apply_hard_warps_bgr(
+    img,
+    params: dict,
+    *,
+    is_clean: bool = False,
+    draw_bubble: bool = False,
+    ink_box=None,
+    rng=None,
+):
+    """Apply border artifacts (pre-warp) + perspective/curve/rotate/shadow/motion blur."""
+    rng = _as_rng(rng)
+    out = img
+    applied: dict = {}
+
+    hard_warp = bool(params.get("hard_warp", False))
+
+    # Capture clean page/bubble border color BEFORE drawing spiky corner lobes so warps never smear corner ink
+    base_border_val = _border_fill_value(out)
+    clean_warp_kw = {"border_mode": cv2.BORDER_CONSTANT, "border_value": base_border_val}
+
+    # 1. Pre-warp border artifacts so they distort physically together with the text
+    frame_opt = params.get("frame_border", None)
+    if bool(frame_opt):
+        out = draw_frame_border_bgr(out, rng=rng)
+        applied["frame_border"] = True
+
+    spiky_opt = params.get("spiky_border", None)
+    use_spiky = bool(spiky_opt) if spiky_opt is not None else (
+        (not is_clean) and draw_bubble and _rand_bool(rng, NATIVE_SPIKY_BORDER_PROB)
+    )
+    if use_spiky:
+        out = draw_spiky_bubble_edge_bgr(out, rng=rng, ink_box=ink_box)
+        applied["spiky_border"] = True
+
+    warp_border_kw = clean_warp_kw if (use_spiky or is_clean) else {}
+
+    # 2. Optional whole-crop rotation (affine, unclipped)
+    rot_opt = params.get("block_rotate", 0.0)
+    rot_deg = float(rot_opt) if rot_opt else 0.0
+    if rot_deg:
+        out = rotate_crop_bgr(out, rot_deg, **warp_border_kw)
+        applied["block_rotate"] = round(rot_deg, 2)
+
+    # 3. Curved page-curl / barrel / wave warp
+    curve_opt = params.get("warp_curve", None)
+    if curve_opt is None:
+        curve_prob = 0.45 if hard_warp else (0.04 if is_clean else NATIVE_CURVE_PROB)
+        use_curve = _rand_bool(rng, curve_prob)
+        curve_strength = None
+    elif isinstance(curve_opt, bool):
+        use_curve = curve_opt
+        curve_strength = None
+    else:
+        curve_strength = float(curve_opt)
+        use_curve = curve_strength > 1e-3
+    if use_curve:
+        curve_mode = str(params.get("warp_curve_mode", "auto"))
+        out = warp_curved_bgr(out, strength=curve_strength, mode=curve_mode, rng=rng, **warp_border_kw)
+        applied["warp_curve"] = curve_mode if curve_strength is None else round(curve_strength, 3)
+
+    # 4. Full 4-corner perspective warp
+    persp_opt = params.get("perspective", None)
+    if persp_opt is None:
+        persp_prob = 0.78 if hard_warp else (0.06 if is_clean else NATIVE_PERSPECTIVE_PROB)
+        use_persp = _rand_bool(rng, persp_prob)
+        persp_strength = _rand_float(rng, 0.14, 0.32) if (use_persp and hard_warp) else None
+    elif isinstance(persp_opt, bool):
+        use_persp = persp_opt
+        persp_strength = _rand_float(rng, 0.14, 0.32) if (use_persp and hard_warp) else None
+    else:
+        persp_strength = float(persp_opt)
+        use_persp = persp_strength > 1e-3
+    if use_persp:
+        persp_mode = str(params.get("perspective_mode", "auto"))
+        out = warp_perspective_bgr(out, strength=persp_strength, mode=persp_mode, rng=rng, **warp_border_kw)
+        applied["perspective"] = persp_mode if persp_strength is None else round(persp_strength, 3)
+
+    # 5. Binding-gutter shadow / uneven lighting
+    gs_opt = params.get("gutter_shadow", None)
+    if gs_opt is None:
+        gs_prob = 0.42 if hard_warp else (0.08 if is_clean else NATIVE_GUTTER_SHADOW_PROB)
+        use_gs = _rand_bool(rng, gs_prob)
+        gs_strength = None
+    elif isinstance(gs_opt, bool):
+        use_gs = gs_opt
+        gs_strength = None
+    else:
+        gs_strength = float(gs_opt)
+        use_gs = gs_strength > 1e-3
+    if use_gs:
+        out = apply_gutter_shadow_bgr(out, strength=gs_strength, rng=rng)
+        applied["gutter_shadow"] = True
+
+    # 6. Directional motion blur
+    mb_opt = params.get("motion_blur", None)
+    if mb_opt is None:
+        mb_prob = 0.16 if hard_warp else (0.0 if is_clean else NATIVE_MOTION_BLUR_PROB)
+        use_mb = _rand_bool(rng, mb_prob)
+        mb_k = None
+    elif isinstance(mb_opt, bool):
+        use_mb = mb_opt
+        mb_k = None
+    else:
+        mb_k = int(mb_opt)
+        use_mb = mb_k >= 3
+    if use_mb:
+        out = apply_motion_blur_bgr(out, ksize=mb_k, rng=rng)
+        applied["motion_blur"] = True
+
+    return out, applied
+
+
 # =============================================================================
 # Targeted ~100k edge-case dataset generator (called by modal/modal_app.py)
 # =============================================================================
@@ -914,6 +1525,218 @@ def detect_line_join(repo_dir: Path, language: str, line_join: str, bg_dir: Path
     return " " if language in ("en", "ko") else ""
 
 
+def _elongate_ja_line(rng, line: str, *, max_len: int = 20) -> str:
+    """Organically repeat trailing/vowel kana or exclamation marks from a real corpus line."""
+    s = line.strip()
+    if not s or len(s) >= max_len:
+        return s
+    # Strip trailing period/comma so screaming/emotional runs feel authentic
+    tail_punct = ""
+    if s[-1] in ("。", "、"):
+        s = s[:-1]
+    elif s[-1] in ("！", "!", "？", "?"):
+        tail_punct = s[-1]
+        s = s[:-1]
+    if not s:
+        return line.strip()
+
+    last_ch = s[-1]
+    elong = _VOWEL_ELONG_MAP.get(last_ch)
+    if elong and _rand_bool(rng, 0.72):
+        rep = _rand_int(rng, 2, min(6, max(2, max_len - len(s))))
+        if elong in ("あ", "い", "う", "え", "お") and _rand_bool(rng, 0.25):
+            # Occasional dash mixed into vowel run (e.g. いー!)
+            s = s + "ー" * max(1, rep // 2)
+        else:
+            s = s + elong * rep
+    if tail_punct:
+        bang_rep = _rand_int(rng, 1, min(3, max(1, max_len - len(s))))
+        s = s + tail_punct * bang_rep
+    elif _rand_bool(rng, 0.25) and len(s) < max_len:
+        s = s + ("！" if _rand_bool(rng, 0.8) else "ー")
+    return s[:max_len]
+
+
+def _wrap_block_into_dense_columns(
+    rng,
+    blocks: list[list[str]],
+    *,
+    n_cols: int,
+    target_col_len: int,
+    real_exclam: list[str] | None = None,
+    real_voiced: list[str] | None = None,
+    real_dakuten: list[str] | None = None,
+    elongate_prob: float = 0.45,
+) -> list[str]:
+    """Build tightly packed vertical Japanese columns strictly from corpus lines (zero hardcoded text)."""
+    src_block = list(blocks[int(rng.integers(0, len(blocks)))])
+    # Stitch neighboring corpus lines if we need more characters for a very dense block
+    joined = "".join(_clean_jp_line(ln) for ln in src_block)
+    tries = 0
+    need_chars = max(target_col_len * max(4, n_cols - 3), 80)
+    while len(joined) < need_chars and tries < 6:
+        extra_blk = blocks[int(rng.integers(0, len(blocks)))]
+        joined += "".join(_clean_jp_line(ln) for ln in extra_blk)
+        tries += 1
+
+    # Optionally open the rightmost columns with punchy elongated exclamations (like the example bubble)
+    cols: list[str] = []
+    use_exclam_opener = bool(real_exclam or real_voiced) and _rand_bool(rng, 0.65)
+    if use_exclam_opener:
+        pool = (real_exclam or []) + (real_voiced or [])
+        n_open = min(n_cols // 3, _rand_int(rng, 1, 4))
+        for _ in range(n_open):
+            utt = _clean_jp_line(str(pool[int(rng.integers(0, len(pool)))]))
+            if utt:
+                col_s = _elongate_ja_line(rng, utt, max_len=max(6, target_col_len))
+                if len(col_s) >= 3:
+                    cols.append(col_s)
+
+    # Slice the coherent prose stream into vertical columns of roughly target_col_len (ragged like real manga)
+    pos = 0
+    while len(cols) < n_cols and pos < len(joined):
+        rem = len(joined) - pos
+        col_len = max(6, min(rem, target_col_len + _rand_int(rng, -4, 3)))
+        seg = joined[pos : pos + col_len].strip()
+        pos += col_len
+        if len(seg) < 4:
+            continue
+        if _rand_bool(rng, elongate_prob) and len(seg) <= target_col_len - 1:
+            seg = _elongate_ja_line(rng, seg, max_len=target_col_len + 3)
+        cols.append(seg)
+
+    # If still short, pad with elongated corpus lines (or a dakuten/voiced exclamation!)
+    while len(cols) < max(6, n_cols // 2):
+        fallback_pool = (real_exclam or []) + (real_voiced or []) + (real_dakuten or [])
+        if fallback_pool:
+            utt = _clean_jp_line(str(fallback_pool[int(rng.integers(0, len(fallback_pool)))]))
+            cols.append(_elongate_ja_line(rng, utt, max_len=target_col_len))
+        else:
+            break
+
+    # Trim any ultra-long tail column so columns stay dense without producing a skinny needle
+    max_allowed = target_col_len + 5
+    return [c[:max_allowed] for c in cols if c.strip()]
+
+
+def build_dense_block_sample(
+    rng,
+    blocks: list[list[str]],
+    font_path: str,
+    is_drawable_fn,
+    *,
+    real_dakuten: list[str] | None = None,
+    real_voiced: list[str] | None = None,
+    real_exclam: list[str] | None = None,
+    force_warp: bool | None = None,
+) -> tuple[list[str], dict]:
+    """Build an ultra-dense multi-column vertical Japanese edge case (inspired by chaotic monologue bubbles).
+
+    Supports tight column pitch, repeated/elongated kana runs, shrinking trailing kana,
+    spiky/organic hatched bubble corners, thin margin borders, and optional hard perspective/curl warps.
+    """
+    n_cols = _rand_int(rng, 8, 16)
+    target_col_len = _rand_int(rng, 9, 16)
+    lines = _wrap_block_into_dense_columns(
+        rng,
+        blocks,
+        n_cols=n_cols,
+        target_col_len=target_col_len,
+        real_exclam=real_exclam,
+        real_voiced=real_voiced,
+        real_dakuten=real_dakuten,
+        elongate_prob=_rand_float(rng, 0.25, 0.65),
+    )
+    if len(lines) < 6:
+        raise ValueError("insufficient lines for dense block")
+
+    # Strict drawability check across unique characters (fast, zero tofu, never truncates labels!)
+    for ch in set("".join(lines)):
+        if ch not in VOICING_MARKS and not is_drawable_fn(font_path, ch):
+            raise ValueError(f"font cannot draw {ch!r}")
+
+    dark_page = _rand_bool(rng, 0.12)
+    on_busy_art = (not dark_page) and _rand_bool(rng, 0.14)
+    if dark_page:
+        v_txt = _rand_int(rng, 224, 256)
+        text_color = f"#{v_txt:02x}{v_txt:02x}{v_txt:02x}"
+        bg_val = _rand_int(rng, 8, 34)
+        bg_color = (bg_val, bg_val, bg_val)
+        stroke_size = 0
+        stroke_color = "black"
+    elif on_busy_art:
+        text_color = "black"
+        bg_color = None
+        stroke_size = _rand_choice(rng, (3, 4, 5))
+        stroke_color = "white"
+    else:
+        ink_v = _rand_int(rng, 0, 42) if _rand_bool(rng, 0.45) else 0
+        text_color = f"#{ink_v:02x}{ink_v:02x}{ink_v:02x}"
+        bg_color = None
+        stroke_size = 0
+        stroke_color = "white"
+
+    use_warp = bool(force_warp) if force_warp is not None else _rand_bool(rng, 0.62)
+    use_spiky = (not on_busy_art) and _rand_bool(rng, 0.58)
+    use_frame = (not on_busy_art) and _rand_bool(rng, 0.42)
+    # Keep font size high before resize so dense glyphs rasterize cleanly and stay readable after warping
+    font_size = _rand_int(rng, 32, 46)
+
+    margin_pad = _rand_int(rng, 6, 18) if not use_spiky else _rand_int(rng, 10, 26)
+    params = {
+        "lang": "ja",
+        "font_path": font_path,
+        "font_size": font_size,
+        "vertical": True,
+        "line_height": _rand_float(rng, 0.02, 0.22),
+        "letter_spacing": _rand_float(rng, -0.06, 0.04),
+        "text_color": text_color,
+        "color_mode": "solid",
+        "stroke_size": stroke_size,
+        "stroke_color": stroke_color,
+        "shadow_size": 0,
+        "irregular": True,
+        "line_scale_min": _rand_float(rng, 0.90, 0.97),
+        "line_scale_max": _rand_float(rng, 1.03, 1.14),
+        "line_shift": _rand_float(rng, 0.10, 0.55),
+        "char_jitter_prob": _rand_float(rng, 0.35, 0.85),
+        "char_scale_min": _rand_float(rng, 0.86, 0.94),
+        "char_scale_max": _rand_float(rng, 1.06, 1.16),
+        "wobble": _rand_float(rng, 0.02, 0.065),
+        "rotate": _rand_float(rng, 0.5, 3.8),
+        "small_kana": True,
+        "taper_end_prob": 0.55,
+        "sfx": False,
+        "draw_bubble": False,
+        "clean_bg": not on_busy_art,
+        "clean_bg_color": bg_color,
+        "clean_margin": (
+            max(4, margin_pad + _rand_int(rng, -2, 8)),
+            max(4, margin_pad + _rand_int(rng, -2, 8)),
+            max(6, margin_pad + _rand_int(rng, 0, 14)),
+            max(6, margin_pad + _rand_int(rng, 0, 14)),
+        ),
+        "clean_box_border": False,
+        "clean_bleedthrough": (not on_busy_art) and (not dark_page) and _rand_bool(rng, 0.15),
+        "hard_manga_bg": on_busy_art and _rand_bool(rng, 0.65),
+        "spiky_border": use_spiky,
+        "frame_border": use_frame,
+        "hard_warp": use_warp,
+        "perspective": (_rand_float(rng, 0.12, 0.30) if use_warp else False),
+        "warp_curve": (_rand_float(rng, 0.04, 0.13) if (use_warp and _rand_bool(rng, 0.55)) else False),
+        "gutter_shadow": _rand_bool(rng, 0.45 if use_warp else 0.22),
+        "motion_blur": (3 if (use_warp and _rand_bool(rng, 0.15)) else False),
+        "block_rotate": (_rand_float(rng, -8.0, 8.0) if (use_warp and _rand_bool(rng, 0.40)) else 0.0),
+        "raw_scan_hard": _rand_bool(rng, 0.25 if on_busy_art else 0.10),
+        "fg_occlude_prob": 0.12 if on_busy_art else 0.0,
+        "trunc_prob": 0.0,
+        "no_invert": True,
+        "min_effective_font": NATIVE_DENSE_MIN_EFFECTIVE_FONT,
+        "max_size": _rand_choice(rng, (600, 640, 720)),
+    }
+    return lines, params
+
+
 def build_clean_paragraph(rng, blocks: list[list[str]], font_path: str, is_drawable_fn) -> tuple[list[str], dict]:
     # 100% real coherent multi-line blocks from corpora (zero hardcoded text)
     src_block = list(blocks[int(rng.integers(0, len(blocks)))])
@@ -982,6 +1805,9 @@ def build_clean_paragraph(rng, blocks: list[list[str]], font_path: str, is_drawa
         "clean_box_border": (not on_busy_art) and bool(rng.random() < 0.18),
         "clean_bleedthrough": (not on_busy_art) and (not dark_page) and bool(rng.random() < 0.22),
         "hard_manga_bg": on_busy_art and bool(rng.random() < 0.60),
+        "perspective": (float(rng.uniform(0.07, 0.20)) if rng.random() < 0.28 else False),
+        "warp_curve": (float(rng.uniform(0.03, 0.09)) if rng.random() < 0.18 else False),
+        "gutter_shadow": bool(rng.random() < 0.22),
         "no_invert": True,
         "min_effective_font": CLEAN_BG_MIN_EFFECTIVE_FONT,
         "max_size": 600,
@@ -1076,6 +1902,7 @@ def build_dakuten_sample(
         "clean_bg": False,
         "hard_manga_bg": (not draw_bubble) and bool(rng.random() < 0.65),
         "raw_scan_hard": (not draw_bubble) and bool(rng.random() < 0.58),
+        "hard_warp": bool(rng.random() < 0.42),
         "fg_occlude_prob": 0.18 if not draw_bubble else 0.08,
         "trunc_prob": 0.0,
         "no_invert": True,
@@ -1156,6 +1983,20 @@ def _generate_one(task: tuple[int, str]) -> dict | None:
                 font_path = f_pool[int(rng.integers(0, len(f_pool)))]
                 lines, params = build_clean_paragraph(rng, cfg["blocks"], font_path, is_drawable)
                 source = "edgecase_clean_paragraph"
+            elif kind in ("dense_block", "warped_dense"):
+                f_pool = cfg["clean_fonts"] if rng.random() < 0.70 else cfg["all_fonts"]
+                font_path = f_pool[int(rng.integers(0, len(f_pool)))]
+                lines, params = build_dense_block_sample(
+                    rng,
+                    cfg["blocks"],
+                    font_path,
+                    is_drawable,
+                    real_dakuten=cfg["real_dakuten"],
+                    real_voiced=cfg["real_voiced"],
+                    real_exclam=cfg["real_exclam"],
+                    force_warp=(True if kind == "warped_dense" else None),
+                )
+                source = "edgecase_dense_warped" if params.get("hard_warp") else "edgecase_dense_block"
             else:
                 f_pool = cfg["expressive_fonts"] if rng.random() < 0.72 else cfg["all_fonts"]
                 font_path = f_pool[int(rng.integers(0, len(f_pool)))]
@@ -1280,14 +2121,26 @@ def run_edgecase_pipeline(
     from tqdm import tqdm
 
     mode = edgecase_mode.strip().lower()
+    dense_ratio = 0.0
     if mode in ("both", "all", "edgecases"):
-        p_ratio = float(min(1.0, max(0.0, edgecase_paragraph_ratio)))
+        dense_ratio = 0.25
+        rem = 1.0 - dense_ratio
+        p_ratio = float(min(1.0, max(0.0, edgecase_paragraph_ratio))) * rem
     elif mode in ("clean_paragraph", "paragraph", "multiline"):
         p_ratio = 1.0
     elif mode in ("dakuten", "handakuten", "voicing"):
         p_ratio = 0.0
+    elif mode in ("dense_block", "dense", "long_vertical"):
+        p_ratio = 0.0
+        dense_ratio = 1.0
+    elif mode in ("warped", "hard_warp", "perspective"):
+        p_ratio = 0.0
+        dense_ratio = 1.0
     else:
-        raise ValueError(f"Unknown edgecase_mode={edgecase_mode!r}. Use 'all', 'clean_paragraph', or 'dakuten'.")
+        raise ValueError(
+            f"Unknown edgecase_mode={edgecase_mode!r}. "
+            "Use 'all', 'clean_paragraph', 'dakuten', 'dense_block', or 'warped'."
+        )
 
     normalizer = import_repo_normalizer()
     if dakuten_char == "auto":
@@ -1335,11 +2188,22 @@ def run_edgecase_pipeline(
     }
 
     def _kind_for(i: int) -> str:
+        if mode in ("warped", "hard_warp", "perspective"):
+            return "warped_dense"
+        if dense_ratio >= 1.0:
+            return "dense_block"
         if p_ratio >= 1.0:
             return "clean_paragraph"
-        if p_ratio <= 0.0:
+        if p_ratio <= 0.0 and dense_ratio <= 0.0:
             return "dakuten"
-        return "clean_paragraph" if (i % 1000) < int(round(p_ratio * 1000)) else "dakuten"
+        slot = i % 1000
+        d_cut = int(round(dense_ratio * 1000))
+        p_cut = d_cut + int(round(p_ratio * 1000))
+        if slot < d_cut:
+            return "dense_block"
+        if slot < p_cut:
+            return "clean_paragraph"
+        return "dakuten"
 
     preview_bytes = None
     preview_filename = None
@@ -1347,7 +2211,10 @@ def run_edgecase_pipeline(
         _worker_init(worker_cfg)
         prev_recs = []
         for i in range(max(2, preview_n)):
-            kind = "clean_paragraph" if (p_ratio >= 1.0 or (p_ratio > 0.0 and i % 2 == 0)) else "dakuten"
+            if dense_ratio >= 1.0 or p_ratio >= 1.0:
+                kind = _kind_for(i)
+            else:
+                kind = ["clean_paragraph", "dakuten", "dense_block", "warped_dense"][i % 4]
             rec = _generate_one((i, kind))
             if rec is not None:
                 prev_recs.append(rec)

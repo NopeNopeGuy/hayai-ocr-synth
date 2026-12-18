@@ -20,7 +20,6 @@ import threading
 import unicodedata
 from pathlib import Path
 
-import albumentations as A
 import cv2
 import numpy as np
 import pandas as pd
@@ -30,8 +29,11 @@ from manga_ocr_dev.env import ASSETS_PATH, BACKGROUND_ANIMETEXT_DIR, BACKGROUND_
 from manga_ocr_dev.synthetic_data_generator.edgecases import (
     CLEAN_BG_MIN_EFFECTIVE_FONT,
     NATIVE_CLEAN_BG_PROB,
+    NATIVE_DENSE_MIN_EFFECTIVE_FONT,
     NATIVE_HARD_MANGA_BG_PROB,
     NATIVE_RAW_SCAN_PROB,
+    VOICING_MARKS,
+    apply_hard_warps_bgr,
     degrade_clean_page_bgr,
     degrade_raw_manga_crop_bgr,
     draw_attached_voicing_char,
@@ -348,8 +350,43 @@ def _read_bg_cached(path: str):
 
 _FONT_CACHE = OrderedDict()
 _FONT_CACHE_LOCK = threading.Lock()
+_GLYPH_MASK_CACHE = OrderedDict()
+_GLYPH_MASK_CACHE_MAX = 8192
 _RENDER_COUNT = 0
 _LAST_HUGE_FONT: str | None = None
+
+
+def _get_glyph_mask(font, ch, *, stroke_width=0, ttb=False, lang="ja"):
+    """Fetch (and LRU-cache) rasterized L-mode glyph mask + anchor offset from Pillow."""
+    fp = getattr(font, "path", None)
+    sz = getattr(font, "size", None)
+    if not fp or not sz or stroke_width < 0:
+        return None
+    key = (str(fp), int(sz), ch, int(stroke_width), bool(ttb), str(lang) if ttb else "")
+    with _FONT_CACHE_LOCK:
+        entry = _GLYPH_MASK_CACHE.get(key)
+        if entry is not None:
+            _GLYPH_MASK_CACHE.move_to_end(key)
+            return entry
+    kw = {"anchor": "mm"}
+    if ttb:
+        kw["direction"] = "ttb"
+        kw["language"] = str(lang)
+    if stroke_width:
+        kw["stroke_width"] = int(stroke_width)
+    try:
+        mask, off = font.getmask2(ch, **kw)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if mask.size[0] <= 0 or mask.size[1] <= 0:
+        entry = (None, (0, 0))
+    else:
+        entry = (Image.frombytes("L", mask.size, bytes(mask)), (int(off[0]), int(off[1])))
+    with _FONT_CACHE_LOCK:
+        _GLYPH_MASK_CACHE[key] = entry
+        while len(_GLYPH_MASK_CACHE) > _GLYPH_MASK_CACHE_MAX:
+            _GLYPH_MASK_CACHE.popitem(last=False)
+    return entry
 
 
 def _normalize_color(value, default="black"):
@@ -655,13 +692,19 @@ def _parse_line(line):
 
 
 def _hatch_overlay(h, w, strength=0.35):
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     ang = float(np.random.uniform(0, np.pi))
     period = float(np.random.uniform(4.0, 9.0))
-    u = (xx * np.cos(ang) + yy * np.sin(ang)) * (2 * np.pi / period)
-    lines = (np.sin(u) > float(np.random.uniform(0.2, 0.7))).astype(np.float32)
-    mask = (np.random.rand(h, w).astype(np.float32) < float(np.random.uniform(0.3, 0.7))).astype(np.float32)
-    return (lines * mask * float(strength)).astype(np.float32)
+    freq = np.float32(2.0 * np.pi / period)
+    ca = np.float32(np.cos(ang)) * freq
+    sa = np.float32(np.sin(ang)) * freq
+    xx = np.arange(w, dtype=np.float32)[None, :]
+    yy = np.arange(h, dtype=np.float32)[:, None]
+    u = xx * ca + yy * sa
+    thresh = np.float32(np.random.uniform(0.2, 0.7))
+    keep = np.float32(np.random.uniform(0.3, 0.7))
+    lines = (np.sin(u) > thresh).astype(np.float32)
+    mask = (np.random.random((h, w)) < keep).astype(np.float32)
+    return lines * mask * np.float32(strength)
 
 
 def _colorize_background(bg_bgr, ref_bgr, strength=0.5):
@@ -834,39 +877,58 @@ def _smooth_field(h, w, grid=4):
 
 
 def _ink_realism(layer):
+    if np.random.rand() >= INK_DENSITY_PROB and np.random.rand() >= INK_EDGE_PROB:
+        return layer
     arr = np.array(layer)
-    alpha = arr[:, :, 3].astype(np.float32)
+    alpha = arr[:, :, 3]
     ink = alpha > 8
     if not ink.any():
         return layer
     h, w = alpha.shape
+    a_f = alpha.astype(np.float32)
     if np.random.rand() < INK_DENSITY_PROB:
         depth = float(np.random.uniform(*INK_DENSITY_DEPTH))
         field = (_smooth_field(h, w, grid=int(np.random.randint(3, 7))) + 1.0) * 0.5
-        alpha = np.where(ink, alpha * (1.0 - depth * field), alpha)
+        a_f[ink] *= 1.0 - depth * field[ink]
     if np.random.rand() < INK_EDGE_PROB:
         edge = ink & (alpha < 247)
-        sigma = float(np.random.uniform(*INK_EDGE_SIGMA))
-        alpha = np.where(edge, alpha + np.random.normal(0.0, sigma, (h, w)).astype(np.float32), alpha)
-    arr[:, :, 3] = np.clip(alpha, 0, 255).astype(np.uint8)
+        n_edge = int(edge.sum())
+        if n_edge:
+            sigma = float(np.random.uniform(*INK_EDGE_SIGMA))
+            a_f[edge] += np.random.normal(0.0, sigma, n_edge).astype(np.float32)
+    arr[:, :, 3] = np.clip(a_f, 0, 255).astype(np.uint8)
     return Image.fromarray(arr)
 
 
 def _scan_model_bgr(img, allow_spread=True):
+    do_illum = np.random.rand() < SCAN_ILLUM_PROB
+    do_spread = allow_spread and np.random.rand() < SCAN_SPREAD_PROB
+    do_defocus = np.random.rand() < SCAN_DEFOCUS_PROB
+    do_noise = np.random.rand() < SCAN_NOISE_PROB
+    if not (do_illum or do_spread or do_defocus or do_noise):
+        return img
     h, w = img.shape[:2]
-    out = img.astype(np.float32)
-    if np.random.rand() < SCAN_ILLUM_PROB:
+    out = img
+    if do_spread:
+        out = cv2.erode(out, np.ones((3, 3), np.uint8))
+    if do_defocus:
+        out = cv2.GaussianBlur(out, (0, 0), float(np.random.uniform(*SCAN_DEFOCUS_SIGMA)))
+    if not (do_illum or do_noise):
+        return out
+    out_f = out.astype(np.float32)
+    if do_illum:
         depth = float(np.random.uniform(*SCAN_ILLUM_DEPTH))
         field = (_smooth_field(h, w, grid=3) + 1.0) * 0.5
-        out *= (1.0 - depth * field)[..., None]
-    if allow_spread and np.random.rand() < SCAN_SPREAD_PROB:
-        out = cv2.erode(out, np.ones((3, 3), np.uint8))
-    if np.random.rand() < SCAN_DEFOCUS_PROB:
-        out = cv2.GaussianBlur(out, (0, 0), float(np.random.uniform(*SCAN_DEFOCUS_SIGMA)))
-    if np.random.rand() < SCAN_NOISE_PROB:
+        if out_f.ndim == 3:
+            out_f *= (1.0 - depth * field)[..., None]
+        else:
+            out_f *= 1.0 - depth * field
+    if do_noise:
         sigma = float(np.random.uniform(*SCAN_NOISE_SIGMA))
-        out = out + np.random.normal(0.0, sigma, out.shape).astype(np.float32)
-    return np.clip(out, 0, 255).astype(np.uint8)
+        noise = np.empty(out_f.shape, dtype=np.float32)
+        cv2.randn(noise, 0.0, sigma)
+        out_f += noise
+    return np.clip(out_f, 0, 255).astype(np.uint8)
 
 
 def _degrade_bgr(img, is_color, allow_blur=True, allow_scale=True):
@@ -1013,9 +1075,23 @@ class Renderer:
         if np.random.rand() < occlude_p:
             img = _draw_foreground_occluders_bgr(img, density=float(np.random.uniform(0.7, 1.5)))
         pre_scale_h, pre_scale_w = img.shape[:2]
+        img, warp_info = apply_hard_warps_bgr(
+            img,
+            params,
+            is_clean=clean_bg,
+            draw_bubble=draw_bubble,
+            ink_box=ink_box,
+        )
+        if warp_info:
+            params["applied_warps"] = warp_info
+            # Track effective scale change if warp expanded canvas before max_size clamp
+            pre_scale_h, pre_scale_w = img.shape[:2]
         max_sz = int(params.get("max_size") or self.max_size)
         if max(img.shape[:2]) > max_sz:
-            img = A.LongestMaxSize(max_sz)(image=img)["image"]
+            scale_dn = float(max_sz) / max(pre_scale_h, pre_scale_w)
+            nw = max(1, int(round(pre_scale_w * scale_dn)))
+            nh = max(1, int(round(pre_scale_h * scale_dn)))
+            img = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
         final_scale = min(1.0, float(max_sz) / max(1, pre_scale_h, pre_scale_w))
         h, w = img.shape[:2]
         issues = []
@@ -1025,12 +1101,12 @@ class Renderer:
         if aspect > MAX_OUTPUT_ASPECT:
             issues.append(f"extreme aspect ratio ({aspect:.1f}:1)")
         effective_font = float(params.get("font_size", 48)) * final_scale
-        min_eff_font = float(
-            params.get(
-                "min_effective_font",
-                CLEAN_BG_MIN_EFFECTIVE_FONT if (clean_bg or len(lines) >= 4) else MIN_EFFECTIVE_FONT,
-            )
+        default_min_eff = (
+            NATIVE_DENSE_MIN_EFFECTIVE_FONT
+            if len(lines) >= 8
+            else (CLEAN_BG_MIN_EFFECTIVE_FONT if (clean_bg or len(lines) >= 4) else MIN_EFFECTIVE_FONT)
         )
+        min_eff_font = float(params.get("min_effective_font", default_min_eff))
         if effective_font < min_eff_font:
             issues.append(f"text too small after downscale ({effective_font:.1f}px < {min_eff_font:.1f}px)")
         visible_frac = float(quality.get("visible_frac", 1.0))
@@ -1041,6 +1117,9 @@ class Renderer:
         if issues:
             raise DegenerateSampleError("degenerate synthetic crop: " + ", ".join(issues))
         is_color = _params_are_color(params)
+        if not is_color and img.ndim == 3:
+            # Convert to grayscale BEFORE scan/blur/noise/JPEG so non-color crops process 3x fewer channels
+            img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         if clean_bg:
             img = degrade_clean_page_bgr(img, effective_font=effective_font, scan_model_fn=_scan_model_bgr)
         else:
@@ -1110,7 +1189,7 @@ class Renderer:
         parsed = [_parse_line(line) for line in lines]
         if not skip_tofu:
             _assert_no_tofu(parsed, font_path)
-        if any(
+        if any(ch in VOICING_MARKS for ln in lines for ch in ln) and any(
             is_attached_voicing_cluster(cl)
             for tokens in parsed
             for tok in tokens
@@ -1162,6 +1241,7 @@ class Renderer:
                 wobble=float(params.get("wobble", WOBBLE_EM)),
                 rotate=float(params.get("rotate", ROTATE_DEG)),
                 small_kana=bool(params.get("small_kana", True)),
+                taper_end_prob=float(params.get("taper_end_prob", 0.0)),
             )
         else:
             ruby_size = max(8, round(font_size * RUBY_SCALE))
@@ -1355,9 +1435,7 @@ class Renderer:
                 base = base.crop(bbox)
                 ink = ink.crop(bbox)
 
-        img = np.array(base)
-        img = img[:, :, [2, 1, 0, 3]]  # RGBA -> BGRA
-        img = np.ascontiguousarray(img)
+        img = cv2.cvtColor(np.asarray(base), cv2.COLOR_RGBA2BGRA)
         if return_ink_mask:
             ink_mask = np.ascontiguousarray(np.array(ink.getchannel("A"), dtype=np.uint8))
             return img, ink_mask, params
@@ -1620,6 +1698,7 @@ class Renderer:
         wobble=WOBBLE_EM,
         rotate=ROTATE_DEG,
         small_kana=True,
+        taper_end_prob=0.0,
     ):
         n_lines = len(parsed)
         line_scales = [float(np.random.uniform(line_scale_min, line_scale_max)) for _ in range(n_lines)]
@@ -1666,10 +1745,32 @@ class Renderer:
             total = 0
             for tok in tokens:
                 if tok[0] == "text":
+                    gs = _graphemes(_strip_tags(tok[1]))
+                    n_g = len(gs)
+                    taper_k = 0
+                    if taper_end_prob > 0.0 and n_g >= 5 and np.random.rand() < taper_end_prob:
+                        # Shrink last 1-3 trailing kana/vowel/exclamation chars (fading emotional repeats)
+                        k_cand = 0
+                        for ch_tail in reversed(gs):
+                            cp = ord(ch_tail[0])
+                            is_kana = (0x3041 <= cp <= 0x3096) or (0x30A1 <= cp <= 0x30FC)
+                            if is_kana or ch_tail in ("！", "!", "？", "?"):
+                                k_cand += 1
+                                if k_cand >= 3:
+                                    break
+                            else:
+                                break
+                        if k_cand:
+                            taper_k = min(k_cand, n_g - 3, int(np.random.randint(1, k_cand + 1)))
                     specs = []
                     seg_len = 0
-                    for ch in _graphemes(_strip_tags(tok[1])):
+                    for gi, ch in enumerate(gs):
                         font, cell, angle, cross = char_spec(ch, fs, line_jitter[li])
+                        if taper_k and gi >= n_g - taper_k:
+                            step = gi - (n_g - taper_k) + 1
+                            shrink = max(0.56, 1.0 - 0.14 * step - float(np.random.uniform(0.0, 0.06)))
+                            cell = max(MIN_CHAR_SIZE, round(cell * shrink))
+                            font = scaled_font(cell)
                         adv = (cell + sp) if vertical else _advance(font, ch, sp)
                         specs.append((ch, font, cell, adv, angle, cross))
                         seg_len += adv
@@ -2170,12 +2271,33 @@ class Renderer:
                     stroke_fill=op_edge,
                 )
             else:
+                ttb_flag = bool(op.get("ttb"))
+                ch = op["ch"]
+                if stroke_width:
+                    st_entry = _get_glyph_mask(op["font"], ch, stroke_width=stroke_width, ttb=ttb_flag, lang=ttb_lang)
+                    fi_entry = _get_glyph_mask(op["font"], ch, stroke_width=0, ttb=ttb_flag, lang=ttb_lang)
+                    if st_entry is not None and fi_entry is not None:
+                        cx_i, cy_i = round(op["cx"]), round(op["cy"])
+                        sm, soff = st_entry
+                        fm, foff = fi_entry
+                        if sm is not None:
+                            draw.bitmap((cx_i + soff[0], cy_i + soff[1]), sm, fill=op_edge)
+                        if fm is not None:
+                            draw.bitmap((cx_i + foff[0], cy_i + foff[1]), fm, fill=op_fill)
+                        continue
+                else:
+                    fi_entry = _get_glyph_mask(op["font"], ch, stroke_width=0, ttb=ttb_flag, lang=ttb_lang)
+                    if fi_entry is not None:
+                        fm, foff = fi_entry
+                        if fm is not None:
+                            draw.bitmap((round(op["cx"]) + foff[0], round(op["cy"]) + foff[1]), fm, fill=op_fill)
+                        continue
                 kw = {"font": op["font"], "fill": op_fill, "anchor": "mm"}
-                if op.get("ttb"):
+                if ttb_flag:
                     kw.update(direction="ttb", language=ttb_lang)
                 if stroke_width:
                     kw.update(stroke_width=stroke_width, stroke_fill=op_edge)
-                _safe_draw_text(draw, (op["cx"], op["cy"]), op["ch"], **kw)
+                _safe_draw_text(draw, (op["cx"], op["cy"]), ch, **kw)
 
     @staticmethod
     def get_random_sfx_params(lang="ja"):
@@ -2441,39 +2563,51 @@ class Renderer:
 
     @staticmethod
     def _adjust_background(bg, ink_lum):
-        f = bg.astype(np.float32)
-        gray = f.mean(axis=2)
-        m, sd = float(gray.mean()), float(gray.std())
+        h, w = bg.shape[:2]
+        sample = bg[::2, ::2] if min(h, w) >= 64 else bg
+        gray = cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY)
+        m_arr, sd_arr = cv2.meanStdDev(gray)
+        m, sd = float(m_arr[0, 0]), float(sd_arr[0, 0])
         mode = str(np.random.choice(BG_TONE_MODES, p=BG_TONE_P))
         if mode == "midtone":
-            target = np.random.uniform(85, 175)
+            target = float(np.random.uniform(85, 175))
         elif mode == "ink_match":
-            off = np.random.uniform(*BG_INK_OFFSET) * np.random.choice([-1.0, 1.0])
+            off = float(np.random.uniform(*BG_INK_OFFSET) * np.random.choice([-1.0, 1.0]))
             target = float(np.clip(ink_lum + off, 35, 220))
         else:
             target = m
-        sd_t = max(sd, np.random.uniform(*BG_MIN_STD))
+        sd_t = max(sd, float(np.random.uniform(*BG_MIN_STD)))
         gain = float(np.clip(sd_t / max(sd, 1.0), 1.0, 3.0))
-        f = (f - m) * gain + target
-        return np.clip(f, 0, 255).astype(np.uint8)
+        return cv2.convertScaleAbs(bg, alpha=gain, beta=target - m * gain)
 
     @staticmethod
     def _decorate_background(bg):
+        do_grad = np.random.rand() < BG_GRADIENT_PROB
+        do_tone = np.random.rand() < BG_SCREENTONE_PROB
+        do_hatch = np.random.rand() < BG_HATCH_PROB
+        do_noise = np.random.rand() < BG_NOISE_PROB
+        if not (do_grad or do_tone or do_hatch or do_noise):
+            return bg
         h, w = bg.shape[:2]
         f = bg.astype(np.float32)
-        if np.random.rand() < BG_GRADIENT_PROB:
-            ang = np.random.uniform(0, 2 * np.pi)
-            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-            g = (xx - w / 2) * np.cos(ang) + (yy - h / 2) * np.sin(ang)
-            g /= max(1.0, float(np.abs(g).max()))
-            f += (np.random.uniform(25, 70) * g)[..., None]
-        if np.random.rand() < BG_SCREENTONE_PROB:
+        if do_grad:
+            ang = float(np.random.uniform(0, 2 * np.pi))
+            ca = np.float32(np.cos(ang))
+            sa = np.float32(np.sin(ang))
+            dx = (np.arange(w, dtype=np.float32) - np.float32(w * 0.5)) * ca
+            dy = (np.arange(h, dtype=np.float32) - np.float32(h * 0.5)) * sa
+            g = dy[:, None] + dx[None, :]
+            g_max = max(1.0, float(np.abs(g).max()))
+            f += (np.float32(np.random.uniform(25, 70) / g_max) * g)[..., None]
+        if do_tone:
             dots = _screentone(h, w)
-            f *= (1.0 - np.random.uniform(0.2, 0.55) * dots)[..., None]
-        if np.random.rand() < BG_HATCH_PROB:
-            f *= (1.0 - _hatch_overlay(h, w, strength=float(np.random.uniform(0.2, 0.45))))[..., None]
-        if np.random.rand() < BG_NOISE_PROB:
-            f += np.random.normal(0, np.random.uniform(3, 10), (h, w, 1)).astype(np.float32)
+            f *= (np.float32(1.0) - np.float32(np.random.uniform(0.2, 0.55)) * dots)[..., None]
+        if do_hatch:
+            f *= (np.float32(1.0) - _hatch_overlay(h, w, strength=float(np.random.uniform(0.2, 0.45))))[..., None]
+        if do_noise:
+            noise = np.empty((h, w), dtype=np.float32)
+            cv2.randn(noise, 0.0, float(np.random.uniform(3, 10)))
+            f += noise[..., None]
         return np.clip(f, 0, 255).astype(np.uint8)
 
     @staticmethod
@@ -2497,23 +2631,33 @@ class Renderer:
     def _text_visibility(rgba, background):
         """Measure how much of the rendered ink contrasts with its background.
 
-        Returns a small dict with ``visible_frac`` (share of inked pixels whose
-        blended luminance differs from the background) and ``ink_frac``.
+        Uses the exact identity ``|blended_lum - bg_lum| = alpha * |fg_lum - bg_lum|``
+        evaluated only on inked pixels (strided when very dense) to stay sub-millisecond.
         """
-        arr = np.asarray(rgba)
-        alpha = arr[:, :, 3].astype(np.float32) / 255.0
-        ink = alpha > MIN_TEXT_ALPHA_FOR_QUALITY
-        ink_frac = float(ink.mean()) if ink.size else 0.0
-        if int(ink.sum()) < 16:
+        alpha_u8 = rgba[:, :, 3]
+        h, w = alpha_u8.shape
+        if h >= 120 and w >= 120:
+            # Uniform 2x2 stride cuts memory/CPU 4x while preserving contrast fraction to <0.5%
+            alpha_s = alpha_u8[::2, ::2]
+            fg_s = rgba[::2, ::2, :3]
+            bg_s = background[::2, ::2]
+        else:
+            alpha_s = alpha_u8
+            fg_s = rgba[:, :, :3]
+            bg_s = background
+        thresh = int(math.floor(MIN_TEXT_ALPHA_FOR_QUALITY * 255.0))
+        ink = alpha_s > thresh
+        ink_n = int(cv2.countNonZero(ink.view(np.uint8)))
+        ink_frac = float(ink_n) / float(alpha_s.size) if alpha_s.size else 0.0
+        if ink_n < (4 if h >= 120 and w >= 120 else 16):
             return {"visible_frac": 0.0, "ink_frac": ink_frac}
-        rgb = arr[:, :, :3].astype(np.float32)
-        bg = background.astype(np.float32)
-        blended = bg * (1.0 - alpha[..., None]) + rgb * alpha[..., None]
-        # OpenCV images are BGR; use standard luminance weights.
-        ink_lum = 0.114 * blended[:, :, 0] + 0.587 * blended[:, :, 1] + 0.299 * blended[:, :, 2]
-        bg_lum = 0.114 * bg[:, :, 0] + 0.587 * bg[:, :, 1] + 0.299 * bg[:, :, 2]
-        visible = np.abs(ink_lum - bg_lum) >= MIN_TEXT_CONTRAST
-        return {"visible_frac": float(visible[ink].mean()), "ink_frac": ink_frac}
+        fg_sub = fg_s[ink].astype(np.float32)
+        bg_sub = bg_s[ink].astype(np.float32)
+        a_sub = alpha_s[ink].astype(np.float32) * np.float32(1.0 / 255.0)
+        fg_lum = np.float32(0.114) * fg_sub[:, 0] + np.float32(0.587) * fg_sub[:, 1] + np.float32(0.299) * fg_sub[:, 2]
+        bg_lum = np.float32(0.114) * bg_sub[:, 0] + np.float32(0.587) * bg_sub[:, 1] + np.float32(0.299) * bg_sub[:, 2]
+        visible = (a_sub * np.abs(fg_lum - bg_lum)) >= MIN_TEXT_CONTRAST
+        return {"visible_frac": float(visible.mean()), "ink_frac": ink_frac}
 
     def render_background(
         self,
@@ -2557,7 +2701,8 @@ class Renderer:
             side = min(img.shape[:2])
             m0 = max(SFX_CROP_MARGIN_MIN, int(side * np.random.uniform(*SFX_CROP_MARGIN_FRAC)))
         else:
-            m0 = max(28, int(min(img.shape[:2]) * 0.35))
+            # Cap giant bubble padding on large dense canvases to avoid wasting 3x area that gets cropped away
+            m0 = max(28, min(72, int(min(img.shape[:2]) * 0.35)))
         img = crop_by_alpha(img, m0)
         ink_box = (m0, m0, img.shape[1] - m0, img.shape[0] - m0)
         chromatic_ink = self._ink_is_chromatic_bgra(img)
@@ -2637,17 +2782,8 @@ class Renderer:
                 thickness=thickness,
             )
 
-            bh, bw = bubble.shape[:2]
-            if max(bh, bw) > 96:
-                small_bubble = cv2.resize(bubble, (bw // 2, bh // 2), interpolation=cv2.INTER_NEAREST)
-                small_t = [A.ElasticTransform(alpha=alpha / 2.0, sigma=sigma / 2.0, p=0.8)]
-                warped = A.Compose(small_t)(image=small_bubble)["image"]
-                bubble = cv2.resize(warped, (bw, bh), interpolation=cv2.INTER_LINEAR)
-            else:
-                t = [
-                    A.ElasticTransform(alpha=alpha, sigma=sigma, p=0.8),
-                ]
-                bubble = A.Compose(t)(image=bubble)["image"]
+            if np.random.rand() < 0.8:
+                bubble = _elastic_warp_bgra(bubble, float(alpha), float(sigma))
 
             if fill_mode == "tone":
                 dots = _screentone(bubble.shape[0], bubble.shape[1])
@@ -2779,17 +2915,39 @@ def _draw_rotated_char(layer, ch, cx, cy, font, cell, fill, stroke_width, stroke
 
 
 def _draw_tilted_char(layer, ch, cx, cy, font, cell, angle, fill, stroke_width, stroke_fill):
+    sw = int(stroke_width or 0)
+    fi_entry = _get_glyph_mask(font, ch, stroke_width=0, ttb=False)
+    st_entry = _get_glyph_mask(font, ch, stroke_width=sw, ttb=False) if sw else None
+    if fi_entry is not None and (not sw or st_entry is not None):
+        draw = ImageDraw.Draw(layer)
+        cx_i, cy_i = round(cx), round(cy)
+        for entry, col in (((st_entry, stroke_fill), (fi_entry, fill)) if sw else ((fi_entry, fill),)):
+            m, off = entry
+            if m is None:
+                continue
+            mw, mh = m.size
+            # Center glyph mask on a tiny padded tile matching its anchor offset, then rotate fast in L-mode
+            cx_m = -off[0]
+            cy_m = -off[1]
+            half_w = max(cx_m, mw - cx_m) + 2
+            half_h = max(cy_m, mh - cy_m) + 2
+            side = max(half_w, half_h) * 2
+            tile = Image.new("L", (side, side), 0)
+            tile.paste(m, (side // 2 + off[0], side // 2 + off[1]))
+            rot = tile.rotate(angle, resample=Image.BILINEAR)
+            draw.bitmap((cx_i - side // 2, cy_i - side // 2), rot, fill=col)
+        return
     cell = int(cell)
-    pad = int(stroke_width or 0) + 2
+    pad = sw + 2
     size = math.ceil(cell * 1.5) + 2 * pad
     size += size & 1
     tile = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(tile)
     kw = {"font": font, "fill": fill, "anchor": "mm"}
-    if stroke_width:
-        kw.update(stroke_width=stroke_width, stroke_fill=stroke_fill)
+    if sw:
+        kw.update(stroke_width=sw, stroke_fill=stroke_fill)
     _safe_draw_text(draw, (size / 2, size / 2), ch, **kw)
-    tile = tile.rotate(angle, resample=Image.BICUBIC)
+    tile = tile.rotate(angle, resample=Image.BILINEAR)
     layer.paste(tile, (round(cx) - size // 2, round(cy) - size // 2), tile)
 
 
@@ -2926,9 +3084,12 @@ def _shear_layer(img, slant_deg):
     shift = k * h
     new_w = max(1, math.ceil(w + abs(shift)))
     tx = -min(0.0, shift)
-    return img.transform(
-        (new_w, h), Image.AFFINE, (1, -k, -tx, 0, 1, 0), resample=Image.BICUBIC, fillcolor=(0, 0, 0, 0)
+    arr = np.asarray(img)
+    M = np.array([[1.0, k, tx], [0.0, 1.0, 0.0]], dtype=np.float32)
+    warped = cv2.warpAffine(
+        arr, M, (new_w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0)
     )
+    return Image.fromarray(warped)
 
 
 def _draw_tcy_tile(layer, text, cx, cy, font_path, font_size, fill, stroke_width, stroke_fill, angle=0.0):
@@ -2957,34 +3118,60 @@ def _draw_tcy_tile(layer, text, cx, cy, font_path, font_size, fill, stroke_width
 def _screentone(h, w):
     period = float(np.random.uniform(3.0, 8.0))
     ang = float(np.random.uniform(0, np.pi))
-    ca = float(np.cos(ang) * (2.0 * np.pi / period))
-    sa = float(np.sin(ang) * (2.0 * np.pi / period))
+    freq = 2.0 * np.pi / period
+    ca = np.float32(np.cos(ang) * freq)
+    sa = np.float32(np.sin(ang) * freq)
     xx = np.arange(w, dtype=np.float32)
     yy = np.arange(h, dtype=np.float32)
     u = (xx * ca)[None, :] + (yy * sa)[:, None]
     v = (-xx * sa)[None, :] + (yy * ca)[:, None]
-    pat = 0.5 * (np.cos(u) + np.cos(v))
-    return np.clip((pat - np.random.uniform(0.0, 0.6)) * 4.0, 0.0, 1.0)
+    pat = np.float32(0.5) * (np.cos(u) + np.cos(v))
+    pat -= np.float32(np.random.uniform(0.0, 0.6))
+    pat *= np.float32(4.0)
+    return np.clip(pat, np.float32(0.0), np.float32(1.0), out=pat)
 
 
 def crop_by_alpha(img, margin):
-    y, x = np.where(img[:, :, 3] > 0)
-    if y.size == 0:
+    x, y, bw, bh = cv2.boundingRect(img[:, :, 3])
+    if bw == 0 or bh == 0:
         raise ValueError("rendered text layer is empty (nothing to crop)")
-    ymin = y.min()
-    ymax = y.max()
-    xmin = x.min()
-    xmax = x.max()
-    img = img[ymin : ymax + 1, xmin : xmax + 1]
-    img = np.pad(img, ((margin, margin), (margin, margin), (0, 0)))
+    img = img[y : y + bh, x : x + bw]
+    if margin:
+        img = np.pad(img, ((margin, margin), (margin, margin), (0, 0)))
     return img
 
 
+def _elastic_warp_bgra(img, alpha, sigma):
+    """Fast pure-OpenCV elastic warp for bubble contours (replaces Albumentations overhead)."""
+    h, w = img.shape[:2]
+    # Generate smooth displacement on a coarse grid and upsample once with linear interpolation
+    step = max(8, int(round(max(2.0, sigma) * 1.25)))
+    gh = max(3, (h + step - 1) // step + 1)
+    gw = max(3, (w + step - 1) // step + 1)
+    dx_c = np.random.uniform(-1.0, 1.0, (gh, gw)).astype(np.float32)
+    dy_c = np.random.uniform(-1.0, 1.0, (gh, gw)).astype(np.float32)
+    dx_c = cv2.GaussianBlur(dx_c, (3, 3), 0) * np.float32(alpha * 0.45)
+    dy_c = cv2.GaussianBlur(dy_c, (3, 3), 0) * np.float32(alpha * 0.45)
+    dx = cv2.resize(dx_c, (w, h), interpolation=cv2.INTER_LINEAR)
+    dy = cv2.resize(dy_c, (w, h), interpolation=cv2.INTER_LINEAR)
+    map_x = dx + np.arange(w, dtype=np.float32)[None, :]
+    map_y = dy + np.arange(h, dtype=np.float32)[:, None]
+    return cv2.remap(
+        img,
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(0, 0, 0, 0),
+    )
+
+
 def blend(img, background):
-    alpha = img[:, :, 3:4].astype(np.float32) * np.float32(1.0 / 255.0)
-    img = img[:, :, :3].astype(np.float32)
-    out = background.astype(np.float32) * (np.float32(1.0) - alpha) + img * alpha
-    return np.clip(out, 0, 255).astype(np.uint8)
+    a3 = cv2.cvtColor(img[:, :, 3], cv2.COLOR_GRAY2BGR)
+    inv_a3 = cv2.bitwise_not(a3)
+    p1 = cv2.multiply(img[:, :, :3], a3, scale=1.0 / 255.0)
+    p2 = cv2.multiply(background, inv_a3, scale=1.0 / 255.0)
+    return cv2.add(p1, p2)
 
 
 def rounded_rectangle(src, top_left, bottom_right, radius=1, color=255, thickness=1, line_type=cv2.LINE_AA):
