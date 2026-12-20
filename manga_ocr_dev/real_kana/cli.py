@@ -426,6 +426,8 @@ def cmd_kuzushiji(args: argparse.Namespace) -> None:
     from manga_ocr_dev.real_kana.kuzushiji import (
         bank_is_current,
         build_kuzushiji_bank,
+        ensure_charshape,
+        ensure_etl9g_dir,
         ensure_kuzushiji_datasets,
     )
 
@@ -433,8 +435,14 @@ def cmd_kuzushiji(args: argparse.Namespace) -> None:
     cache_dir = Path(args.cache_dir).expanduser() if getattr(args, "cache_dir", None) else cfg.root / "kuzushiji_cache"
     include_test = not getattr(args, "no_test", False)
     include_kanji = not getattr(args, "no_kanji", False)
+    include_charshape = not getattr(args, "no_charshape", False)
     if not getattr(args, "no_download", False):
         ensure_kuzushiji_datasets(cache_dir, include_test=include_test, include_kanji=include_kanji)
+        if include_charshape:
+            ensure_charshape(cache_dir)
+    # ETL9G is registration-gated upstream: include it only when files are present.
+    etl9g_dir = ensure_etl9g_dir(cache_dir) if not getattr(args, "no_etl9g", False) else None
+    include_etl9g = etl9g_dir is not None
     if not getattr(args, "force", False) and bank_is_current(
         cfg.root,
         cache_dir=cache_dir,
@@ -442,6 +450,8 @@ def cmd_kuzushiji(args: argparse.Namespace) -> None:
         include_test=include_test,
         include_kanji=include_kanji,
         kanji_per_label=args.kanji_per_label,
+        include_charshape=include_charshape,
+        include_etl9g=include_etl9g,
     ):
         print(json.dumps({"reused": str(cfg.root), "cache_dir": str(cache_dir)}, ensure_ascii=False, indent=2))
         return
@@ -452,6 +462,9 @@ def cmd_kuzushiji(args: argparse.Namespace) -> None:
         include_test=include_test,
         include_kanji=include_kanji,
         kanji_per_label=args.kanji_per_label,
+        include_charshape=include_charshape,
+        include_etl9g=include_etl9g,
+        etl9g_dir=etl9g_dir,
         cfg=cfg,
     )
     print(json.dumps({"bank": str(cfg.root), "cache_dir": str(cache_dir), **marker}, ensure_ascii=False, indent=2))
@@ -670,12 +683,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=argparse.SUPPRESS)
     p.set_defaults(func=cmd_run)
 
-    p = sub.add_parser("kuzushiji", help="fetch CODH Kuzushiji-49 + Kuzushiji-Kanji and build the bank directly")
+    p = sub.add_parser("kuzushiji", help="fetch CODH Kuzushiji-49 + Kuzushiji-Kanji + char-shape and build the bank directly")
     p.add_argument("--cache-dir", default=None, help="dataset cache (default: <root>/kuzushiji_cache)")
-    p.add_argument("--per-label", type=int, default=200, help="max glyphs per kana label (0 = unlimited)")
+    p.add_argument("--per-label", type=int, default=200, help="max glyphs per kana label per source (0 = unlimited)")
     p.add_argument("--kanji-per-label", type=int, default=0, help="max glyphs per kanji in kanji_glyphs/ (0 = none)")
     p.add_argument("--no-test", action="store_true", help="train split only")
     p.add_argument("--no-kanji", action="store_true", help="do not download/scan the kuzushiji-kanji tar")
+    p.add_argument("--no-charshape", action="store_true", help="do not download/use the CODH char-shape full zip (katakana source)")
+    p.add_argument("--no-etl9g", action="store_true", help="never include ETL9G glyphs even when present in the cache")
     p.add_argument("--no-download", action="store_true", help="use existing cache-dir files only")
     p.add_argument("--force", action="store_true", help="rebuild even when the cached bank is current")
     p.set_defaults(func=cmd_kuzushiji)

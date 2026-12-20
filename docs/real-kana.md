@@ -145,9 +145,10 @@ are CC BY-SA 4.0 ("KMNIST Dataset", CODH, adapted from the Kuzushiji Dataset
 by NIJL and others); keep the attribution when redistributing a built bank.
 
 ```bash
-# download Kuzushiji-49 + Kuzushiji-Kanji into <root>/kuzushiji_cache and build
+# download Kuzushiji-49 + Kuzushiji-Kanji + char-shape into <root>/kuzushiji_cache and build
 python -m manga_ocr_dev.real_kana kuzushiji --per-label 200
 python -m manga_ocr_dev.real_kana kuzushiji --per-label 200 --no-kanji  # skip the 310 MB kanji tar
+python -m manga_ocr_dev.real_kana kuzushiji --per-label 200 --no-charshape  # skip the 7.3 GB char-shape zip
 python -m manga_ocr_dev.real_kana kuzushiji --kanji-per-label 4        # also convert kanji glyphs
 ```
 
@@ -163,20 +164,38 @@ python -m manga_ocr_dev.real_kana kuzushiji --kanji-per-label 4        # also co
   The tar is fetched/cached whenever kanji is enabled; `--kanji-per-label N`
   additionally converts up to N glyphs per kanji into `kanji_glyphs/<kanji>/`
   for future use. Any kana-coded folders in the tar do enter `glyphs/`.
+- **Kuzushiji Dataset / char-shape** (`charshape-full.zip`, ~7.3 GB from
+  codh.rois.ac.jp/char-shape, v2): the full 1,086,326-character dataset with
+  pre-cut crops under `<book>/characters/U+XXXX/*.jpg`. This is the katakana
+  source (Kuzushiji-49/ETL9G have none or almost none) and adds many
+  hentaigana variants mapped to modern kana. Crops are photographs, so alpha
+  comes from the colour-separated cleaner; only kana members are decoded
+  (read from the zip central directory, page images are never extracted).
+  `--no-charshape` / Modal `--fetch-charshape false` skips the big download.
+- **ETL9G** (AIST ETL Character Database): 128×127 4-bit records (kanji +
+  71 hiragana). AIST requires registration and serves tokenised links, so
+  Modal cannot fetch it unauthenticated — drop `ETL9G_*` files into
+  `<cache>/etl9g/` (or set `ETL9G_ZIP_URL`) and they are converted and
+  included automatically; absent files are skipped with a warning, not an
+  error. TUAT Nakagawa Lab databases are distributed by postal application
+  only and are not fetchable at all.
 
 Downloads are atomic and cached; re-running reuses the bank while
 `kuzushiji_bank.json` (parameters + source sha256) still matches the cache.
 
-**Modal:** `modal/modal_app.py` fetches both datasets onto the `/cache`
-volume, builds the bank (`kuzushiji_per_label`, default 200), stages it to
-`/tmp`, sets `REAL_KANA_ROOT`, and passes `--kana-bank`/`--real-kana` to the
-generator for Japanese runs:
+**Modal:** `modal/modal_app.py` fetches the datasets onto the `/cache`
+volume (Kuzushiji-49, Kuzushiji-Kanji tar, char-shape full zip; ETL9G only
+when its files are already in the cache), builds the bank
+(`kuzushiji_per_label`, default 200 per source), stages it to `/tmp`, sets
+`REAL_KANA_ROOT`, and passes `--kana-bank`/`--real-kana` to the generator for
+Japanese runs:
 
 ```bash
 modal run modal/modal_app.py --language ja --real-kana auto --kuzushiji-per-label 200
 modal run modal/modal_app.py --language ja --real-kana true
 modal run modal/modal_app.py --language ja --real-kana false   # fonts only, no fetch
 modal run modal/modal_app.py --language ja --fetch-kuzushiji-kanji false  # skip kanji tar
+modal run modal/modal_app.py --language ja --fetch-charshape false  # skip 7.3 GB char-shape zip (no katakana)
 ```
 
 `--real-kana auto` (the default) enables real kana for the `handwritten`

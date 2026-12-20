@@ -286,15 +286,19 @@ def _resolve_real_kana(
     real_kana_mode: str,
     kuzushiji_per_label: int,
     fetch_kuzushiji_kanji: bool,
+    fetch_charshape: bool = True,
     real_kana_root_override: str = "",
 ) -> Path | None:
     """Fetch Kuzushiji datasets and build/cache the real-kana bank on /cache.
 
-    The bank is built from Kuzushiji-49 hiragana (``kuzushiji``); the
-    Kuzushiji-Kanji tar (``kuzushiji-kanji``) is downloaded and cached too.
-    Kanji glyphs cannot be used by the kana-only bank today, so they are not
-    converted (``kanji_per_label=0`` in the builder).  Returns the bank root
-    on the volume, or ``None`` when real kana is off / language is not ``ja``.
+    Sources: Kuzushiji-49 hiragana (``kuzushiji``), the CODH char-shape full
+    dataset (katakana + everything, when *fetch_charshape*), ETL9G when its
+    files are present in the cache (AIST is registration-gated, so this is
+    fail-soft), and the Kuzushiji-Kanji tar (``kuzushiji-kanji``), which is
+    downloaded and cached too.  Kanji glyphs cannot be used by the kana-only
+    bank today, so the tar's kanji are not converted (``kanji_per_label=0``).
+    Returns the bank root on the volume, or ``None`` when real kana is off /
+    language is not ``ja``.
     """
     if real_kana_root_override and Path(real_kana_root_override).is_dir():
         print(f"Using real_kana_root_override: {real_kana_root_override}")
@@ -306,12 +310,26 @@ def _resolve_real_kana(
             print("WARNING: real_kana=true only applies to language='ja'; skipping Kuzushiji bank fetch.")
         return None
 
-    from manga_ocr_dev.real_kana.kuzushiji import bank_is_current, build_kuzushiji_bank, ensure_kuzushiji_datasets
+    from manga_ocr_dev.real_kana.kuzushiji import (
+        bank_is_current,
+        build_kuzushiji_bank,
+        ensure_charshape,
+        ensure_etl9g_dir,
+        ensure_kuzushiji_datasets,
+    )
 
     cache_dir = CACHE_MOUNT / "kuzushiji"
     bank_dest = CACHE_MOUNT / "real_kana_kuzushiji"
     print(f"Fetching/verifying Kuzushiji datasets in {cache_dir}...")
     ensure_kuzushiji_datasets(cache_dir, include_test=True, include_kanji=fetch_kuzushiji_kanji)
+    if fetch_charshape:
+        print("Fetching/verifying CODH char-shape full dataset (~7.3 GB, cached after first run)...")
+        ensure_charshape(cache_dir)
+    # ETL9G: registration-gated upstream; included only when files are present.
+    etl9g_dir = ensure_etl9g_dir(cache_dir)
+    include_etl9g = etl9g_dir is not None
+    if include_etl9g:
+        print(f"Including ETL9G glyphs from {etl9g_dir}")
     if bank_is_current(
         bank_dest,
         cache_dir=cache_dir,
@@ -319,6 +337,8 @@ def _resolve_real_kana(
         include_test=True,
         include_kanji=fetch_kuzushiji_kanji,
         kanji_per_label=0,
+        include_charshape=fetch_charshape,
+        include_etl9g=include_etl9g,
     ):
         print(f"Reusing cached Kuzushiji real-kana bank at {bank_dest}")
         return bank_dest.resolve()
@@ -331,6 +351,9 @@ def _resolve_real_kana(
         include_test=True,
         include_kanji=fetch_kuzushiji_kanji,
         kanji_per_label=0,
+        include_charshape=fetch_charshape,
+        include_etl9g=include_etl9g,
+        etl9g_dir=etl9g_dir,
     )
     print(f"Kuzushiji bank built: {marker['counts']} ({marker['manifest_rows']:,} glyphs)")
     # A rebuilt bank invalidates any tar staged from the previous build.
@@ -497,6 +520,7 @@ def run_notebook_pipeline(
     real_kana: str = "auto",
     kuzushiji_per_label: int = 200,
     fetch_kuzushiji_kanji: bool = True,
+    fetch_charshape: bool = True,
     real_kana_root_override: str = "",
 ) -> dict:
     import pyarrow.parquet as pq
@@ -563,13 +587,15 @@ def run_notebook_pipeline(
     resolved_bg_dir = _stage_backgrounds_to_tmp(cache_bg_dir)
     os.environ["BACKGROUND_ANIMETEXT_DIR"] = str(resolved_bg_dir)
 
-    # Real handwritten kana (ja only): fetch Kuzushiji-49 + Kuzushiji-Kanji from
-    # CODH, build the kana bank on /cache, and stage it to /tmp like fonts/backgrounds.
+    # Real handwritten kana (ja only): fetch Kuzushiji-49 + Kuzushiji-Kanji + CODH
+    # char-shape from CODH (ETL9G when present in cache), build the kana bank on
+    # /cache, and stage it to /tmp like fonts/backgrounds.
     cache_kana_bank = _resolve_real_kana(
         language=language,
         real_kana_mode=real_kana,
         kuzushiji_per_label=kuzushiji_per_label,
         fetch_kuzushiji_kanji=fetch_kuzushiji_kanji,
+        fetch_charshape=fetch_charshape,
         real_kana_root_override=real_kana_root_override,
     )
     resolved_kana_bank = _stage_real_kana_to_tmp(cache_kana_bank) if cache_kana_bank else None
@@ -971,6 +997,7 @@ def main(
     real_kana: str = "auto",
     kuzushiji_per_label: int = 200,
     fetch_kuzushiji_kanji: bool = True,
+    fetch_charshape: bool = True,
 ):
     ec_clean = edgecase_mode.strip().lower() if edgecase_mode else ""
     if ec_clean and ec_clean not in ("off", "none", "false") and ec_clean not in VALID_EDGECASE_MODES:
@@ -1013,6 +1040,7 @@ def main(
         real_kana=real_kana,
         kuzushiji_per_label=kuzushiji_per_label,
         fetch_kuzushiji_kanji=fetch_kuzushiji_kanji,
+        fetch_charshape=fetch_charshape,
     )
     preview_bytes = result.pop("preview_bytes", None)
     preview_name = result.pop("preview_filename", None)
