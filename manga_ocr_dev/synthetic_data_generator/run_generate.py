@@ -34,15 +34,13 @@ from manga_ocr_dev.synthetic_data_generator.lang import normalize_lang
 _generator: SyntheticDataGenerator | None = None
 _WORKER_KANA_BANK: str | None = None
 _WORKER_REAL_KANA = False
-_WORKER_REAL_KANA_PROB: float | None = None
 
 
-def _init_worker(kana_bank=None, real_kana=False, real_kana_prob=None):
+def _init_worker(kana_bank=None, real_kana=False):
     """Disable OpenCV multithreading inside each worker and ensure generator is ready."""
-    global _WORKER_KANA_BANK, _WORKER_REAL_KANA, _WORKER_REAL_KANA_PROB
+    global _WORKER_KANA_BANK, _WORKER_REAL_KANA
     _WORKER_KANA_BANK = kana_bank
     _WORKER_REAL_KANA = bool(real_kana)
-    _WORKER_REAL_KANA_PROB = real_kana_prob
     cv2.setNumThreads(0)
     get_generator()
 
@@ -54,7 +52,6 @@ def get_generator() -> SyntheticDataGenerator:
         _generator = SyntheticDataGenerator(
             kana_bank=_WORKER_KANA_BANK,
             real_kana=_WORKER_REAL_KANA,
-            real_kana_prob=_WORKER_REAL_KANA_PROB,
         )
     return _generator
 
@@ -155,7 +152,6 @@ def run(
     checkpoint_every: int = 1000,
     real_kana: bool = False,
     kana_bank: str | None = None,
-    real_kana_prob: float | None = None,
 ):
     lang = normalize_lang(lang)
     package_str = f"{package:04d}"
@@ -254,7 +250,7 @@ def run(
         max_workers=max_workers,
         mp_context=mp_context,
         initializer=_init_worker,
-        initargs=(worker_kana_bank, bool(real_kana), real_kana_prob),
+        initargs=(worker_kana_bank, bool(real_kana)),
         max_tasks_per_child=10000,
     )
     try:

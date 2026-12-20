@@ -101,9 +101,8 @@ class KanaConfig:
     # enforced as 4 / upscale in :class:`KanaGlyph.max_scale`.
 
     # ---- renderer hook -----------------------------------------------------
-    # Fraction of eligible kana replaced when the opt-in ``real_kana`` flag is
-    # enabled; 1.0 means "use the bank instead of fonts wherever possible".
-    real_kana_prob: float = float(os.environ.get("REAL_KANA_PROB", "1.0"))
+    # ``real_kana`` is on/off: when enabled, every eligible kana uses the bank
+    # wherever a matching glyph exists.
     pen_stroke_frac_min: float = 0.070
     pen_stroke_frac_max: float = 0.100
     pen_pressure_min: float = 0.75

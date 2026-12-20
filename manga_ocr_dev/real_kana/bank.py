@@ -509,25 +509,23 @@ def attach_real_kana(
     *,
     cfg: KanaConfig | None = None,
     rng: np.random.Generator | random.Random | None = None,
-    probability: float | None = None,
     lang: str = "ja",
 ) -> dict[str, Any]:
-    """Attach bank glyphs to eligible char ops.  Mutates *ops* in place."""
+    """Attach bank glyphs to eligible char ops.  Mutates *ops* in place.
+
+    On/off only: every eligible op gets a matching glyph when one exists.
+    """
 
     cfg = cfg or bank.cfg
     if str(lang).lower() not in {"ja", "japanese", "jp"}:
         return {"attached": 0, "skipped": 0}
     rng = rng or np.random.default_rng()
-    probability = cfg.real_kana_prob if probability is None else float(probability)
     stroke_frac = float(rng.uniform(cfg.pen_stroke_frac_min, cfg.pen_stroke_frac_max))
     budget = StrokeBudget(cfg.image_stroke_ratio)
     attached = 0
     skipped = 0
     for op in ops:
         if not _op_is_eligible(op, cfg):
-            continue
-        if float(rng.random()) > probability:
-            skipped += 1
             continue
         cell = _op_cell(op)
         target_h = cell * cfg.kana_height_frac * float(rng.uniform(0.94, 1.06))

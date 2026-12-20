@@ -5,7 +5,7 @@ Pure Pillow + OpenCV + NumPy rendering engine — zero browser, zero temp files,
 ## Public API
 
 - `get_default_background_df()` — prefers `BACKGROUND_ANIMETEXT_DIR`, falls back to `BACKGROUND_DIR`, then creates a safe white dummy background if none exist.
-- `class Renderer(background_df=None, kana_bank=None, real_kana=False, real_kana_prob=None)` — `max_size=600`. Uses bounded LRU caches for fonts (`_FONT_CACHE_MAX=256`), backgrounds (`_BG_IMAGE_CACHE_MAX=512`), and rasterized glyph masks (`_GLYPH_MASK_CACHE_MAX=8192`).
+- `class Renderer(background_df=None, kana_bank=None, real_kana=False)` — `max_size=600`. Uses bounded LRU caches for fonts (`_FONT_CACHE_MAX=256`), backgrounds (`_BG_IMAGE_CACHE_MAX=512`), and rasterized glyph masks (`_GLYPH_MASK_CACHE_MAX=8192`).
 - `Renderer.render(lines, override_css_params=None) -> (img, params)` — full pipeline:
   1. `render_text` (layout, color/WCAG outline, shadows/extrude/hollow/distress/faint, optional `bouten` decor outside `ink_mask`, slant/block-rotate)
   2. `render_background` (clean flat page, manga art, or `round`/`shout`/`thought`/`whisper`/`tremble` speech bubble with optional `bubble_alpha` translucency)

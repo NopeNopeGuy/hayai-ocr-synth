@@ -491,8 +491,6 @@ def _build_override(cfg: dict, preset: str, text: str | None) -> dict:
         override["real_kana"] = True
     elif cfg["real_kana"] == "false":
         override["real_kana"] = False
-    if cfg.get("real_kana_prob") is not None:
-        override["real_kana_prob"] = float(cfg["real_kana_prob"])
 
     if cfg["color"] == "mono":
         override["text_color"] = "black"
@@ -524,7 +522,6 @@ class Engine:
             background_df=cfg["background_df"],
             kana_bank=cfg.get("kana_bank"),
             real_kana=False,
-            real_kana_prob=cfg.get("real_kana_prob"),
         )
         self.fonts_df, self.font_map = get_font_meta()
         self.hand_fonts = list(cfg.get("hand_fonts") or [])
@@ -746,7 +743,6 @@ def _cfg_from_args(args: argparse.Namespace) -> dict:
         "color_mode": args.color_mode,
         "text_color": args.text_color,
         "real_kana": _tri(args.real_kana),
-        "real_kana_prob": args.real_kana_prob,
         "kana_bank": str(Path(args.kana_bank).expanduser()) if args.kana_bank else None,
         "backgrounds": str(Path(args.backgrounds).expanduser()) if args.backgrounds else None,
         "fonts_root": str(Path(args.fonts_root).expanduser()) if args.fonts_root else None,
@@ -1307,7 +1303,6 @@ def _add_generate_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--assets-dir", default=None, help="assets dir (fonts.csv, vocab.csv, ...)")
     parser.add_argument("--kana-bank", default=None, help="real handwritten kana bank (manifest.jsonl)")
     parser.add_argument("--real-kana", default="auto", help="auto | true | false; handwritten preset defaults to true when a bank is supplied")
-    parser.add_argument("--real-kana-prob", type=float, default=None, help="share of kana replaced by real glyphs")
 
     parser.add_argument("--preset-mix", default=None, help="weights for --preset mixed, e.g. dialogue=0.6,handwritten=0.3,sfx=0.1")
     parser.add_argument("--vertical", default="auto", help="auto | true | false")

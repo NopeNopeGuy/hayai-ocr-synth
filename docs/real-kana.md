@@ -174,7 +174,7 @@ generator for Japanese runs:
 
 ```bash
 modal run modal/modal_app.py --language ja --real-kana auto --kuzushiji-per-label 200
-modal run modal/modal_app.py --language ja --real-kana true --real-kana-prob 0.6
+modal run modal/modal_app.py --language ja --real-kana true
 modal run modal/modal_app.py --language ja --real-kana false   # fonts only, no fetch
 modal run modal/modal_app.py --language ja --fetch-kuzushiji-kanji false  # skip kanji tar
 ```
@@ -443,7 +443,6 @@ img, params = renderer.render(
     {
         "vertical": True,
         "font_size": 48,
-        "real_kana_prob": 0.7,    # optional: share of eligible kana replaced
         "real_kana_seed": 1234,   # optional: reproducible attachment
     },
 )
@@ -482,8 +481,8 @@ python -m manga_ocr_dev.synthetic_data_generator.run_generate \
   --package 0 --n_random 2000 --real_kana --kana_bank /mnt/real-kana-final
 ```
 
-`--real_kana` is False by default. `--real_kana_prob` mixes real and font kana
-in the same image (default 1.0 when the flag is on).
+`--real_kana` is False by default; when on, every eligible kana is replaced
+wherever a matching glyph exists (there is no mixing probability).
 
 ## How this differs from the article
 

@@ -115,8 +115,8 @@ RUBY_GAP = 6  # px gap between base text and furigana
 MIN_PAD = 4  # extra padding so stroke/blur never clips at canvas edges
 
 # Real handwritten-kana bank hook.  It is opt-in (``real_kana=True``), just
-# like the SFX split: the default font rendering path is untouched.
-REAL_KANA_PROB = 0.60
+# like the SFX split: the default font rendering path is untouched.  When on,
+# every eligible kana is replaced wherever a matching glyph exists.
 _BANK_ROOT_ENV = "REAL_KANA_ROOT"
 _REAL_KANA_BANK_CACHE = {}
 _REAL_KANA_BANK_LOCK = threading.Lock()
@@ -983,11 +983,10 @@ def _degrade_bgr(img, is_color, allow_blur=True, allow_scale=True):
 class Renderer:
     """Pillow-based renderer. Drop-in replacement for the old browser one."""
 
-    def __init__(self, background_df=None, kana_bank=None, real_kana=False, real_kana_prob=None):
+    def __init__(self, background_df=None, kana_bank=None, real_kana=False):
         self.background_df = background_df if background_df is not None else get_default_background_df()
         self.kana_bank = kana_bank
         self.real_kana = bool(real_kana)
-        self.real_kana_prob = real_kana_prob
         self.max_size = 600
 
     def render(self, lines, override_css_params=None):
@@ -1507,17 +1506,12 @@ class Renderer:
         try:
             from manga_ocr_dev.real_kana.bank import attach_real_kana
 
-            default_prob = getattr(self, "real_kana_prob", None)
-            if default_prob is None:
-                default_prob = getattr(cfg, "real_kana_prob", REAL_KANA_PROB)
-            prob = params.get("real_kana_prob", default_prob)
             seed = params.get("real_kana_seed", None)
             rng = np.random.default_rng(int(seed)) if seed is not None else np.random
-            stats = attach_real_kana(ops, bank, cfg=cfg, rng=rng, probability=float(prob), lang="ja")
+            stats = attach_real_kana(ops, bank, cfg=cfg, rng=rng, lang="ja")
             params["real_kana_stats"] = {
                 "attached": stats["attached"],
                 "skipped": stats["skipped"],
-                "probability": float(prob),
             }
         except Exception as exc:  # noqa: BLE001
             # A missing/broken bank must never break normal rendering.

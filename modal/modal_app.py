@@ -495,7 +495,6 @@ def run_notebook_pipeline(
     line_join: str = "auto",
     apply_repo_normalize: bool = True,
     real_kana: str = "auto",
-    real_kana_prob: float = -1.0,
     kuzushiji_per_label: int = 200,
     fetch_kuzushiji_kanji: bool = True,
     real_kana_root_override: str = "",
@@ -724,8 +723,6 @@ def run_notebook_pipeline(
     ]
     if resolved_kana_bank is not None:
         common += ["--kana-bank", str(resolved_kana_bank)]
-    if real_kana_prob >= 0:
-        common += ["--real-kana-prob", str(real_kana_prob)]
     if bubble_prob >= 0:
         common += ["--bubble-prob", str(bubble_prob)]
     if tight:
@@ -972,7 +969,6 @@ def main(
     line_join: str = "auto",
     apply_repo_normalize: bool = True,
     real_kana: str = "auto",
-    real_kana_prob: float = -1.0,
     kuzushiji_per_label: int = 200,
     fetch_kuzushiji_kanji: bool = True,
 ):
@@ -1015,7 +1011,6 @@ def main(
         line_join=line_join,
         apply_repo_normalize=apply_repo_normalize,
         real_kana=real_kana,
-        real_kana_prob=real_kana_prob,
         kuzushiji_per_label=kuzushiji_per_label,
         fetch_kuzushiji_kanji=fetch_kuzushiji_kanji,
     )

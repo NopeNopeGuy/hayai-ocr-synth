@@ -26,8 +26,8 @@ Re-running reproduces the same layouts for a fixed font library and background d
 one `main()` prints `skipped` for them and renders the other 28 files normally. The bank attachment
 has its own `real_kana_seed`, so a given bank reproduces the same kana placement.
 
-- `29` replaces 100% of eligible kana; kanji stay font-rendered.
-- `30` uses `real_kana_prob=0.5`, so real and font kana mix inside one line.
+- `29` replaces every eligible kana; kanji stay font-rendered.
+- `30` is the horizontal variant of `29` (real kana is all-or-nothing).
 - `31` combines the bank with the mild hand-lettered (`irregular`) layout.
 - `32` opts SFX in with `real_kana_sfx=True`; it stays flat because warped/gradient SFX that carry
   `persp`/`aspect` cannot be matched to a flat bank raster and keep their decorative font.
@@ -46,4 +46,4 @@ has its own `real_kana_seed`, so a given bank reproduces the same kana placement
 | `15_sfx_zigzag_parallel_lines.png` … `20_sfx_soft_hiragana_airy.png` | zigzag/bounce/hill/2-column/tight-spacing/airy |
 | `21_vertical_per_line_colour.png`, `22_sfx_per_char_rainbow.png` | color modes |
 | `23_sfx_hollow_steep.png`, `24_sfx_circle_extrude.png`, `25_sfx_gradient_distress.png`, `26_sfx_stripe_tiny_overlap.png`, `27_sfx_huge_faint_burst.png`, `28_dialogue_distress_small.png` | hard inks |
-| `29_dialogue_real_kana.png`, `30_dialogue_real_kana_mixed.png`, `31_irregular_real_kana.png`, `32_sfx_real_kana.png` | real handwritten kana (`real_kana`, `real_kana_prob`, `real_kana_sfx`) |
+| `29_dialogue_real_kana.png`, `30_dialogue_real_kana_mixed.png`, `31_irregular_real_kana.png`, `32_sfx_real_kana.png` | real handwritten kana (`real_kana`, `real_kana_sfx`) |

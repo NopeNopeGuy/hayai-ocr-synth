@@ -49,7 +49,7 @@ before enabling upload.
 - **`LINES_MODE`** — `hf_dialogue`, `hf_novel`, `local`, `random`, or `sfx`.
 - **`N_IMAGES`** / **`ROWS_PER_SHARD`** — total crops and shard size.
 - **Crop controls** — `VERTICAL`, `BUBBLE`, `BUBBLE_PROB`, `TIGHT`, `IRREGULAR`,
-  `USE_REAL_KANA`, `REAL_KANA_PROB`, `COLOR`, `FONT_SIZE_MIN/MAX`,
+  `USE_REAL_KANA`, `COLOR`, `FONT_SIZE_MIN/MAX`,
   `STROKE_SIZE`, `SLANT_DEG`, `DOUBLE_OUTLINE`, `HARD_INK`, `OVERRIDE_JSON`.
 - **Upload controls** — `PUSH_TO_HUB` (off by default), `UPDATE_CARD`,
   `DRY_RUN_CARD` (on by default), `VERIFY_REMOTE`.

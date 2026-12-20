@@ -395,19 +395,19 @@ def _samples():
         (
             "29_dialogue_real_kana.png",
             ["お前との婚約は破棄する"],
-            _base(real_kana=True, real_kana_prob=1.0, real_kana_seed=28),
+            _base(real_kana=True, real_kana_seed=28),
             28,
         ),
         (
             "30_dialogue_real_kana_mixed.png",
             ["これは本当に手書きなのか"],
-            _base(vertical=False, real_kana=True, real_kana_prob=0.5, real_kana_seed=29),
+            _base(vertical=False, real_kana=True, real_kana_seed=29),
             29,
         ),
         (
             "31_irregular_real_kana.png",
             ["もう逃げられないよ"],
-            _base(real_kana=True, real_kana_prob=1.0, real_kana_seed=30, **_IRR_MILD),
+            _base(real_kana=True, real_kana_seed=30, **_IRR_MILD),
             30,
         ),
         # SFX keeps its fonts unless ``real_kana_sfx`` is set; warped SFX
@@ -431,7 +431,6 @@ def _samples():
                 stroke_size=4,
                 real_kana=True,
                 real_kana_sfx=True,
-                real_kana_prob=1.0,
                 real_kana_seed=31,
             ),
             31,

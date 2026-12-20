@@ -479,7 +479,6 @@ def cmd_render_demo(args: argparse.Namespace) -> None:
         "color_mode": "solid",
         "line_height": 0.45,
         "real_kana": True,
-        "real_kana_prob": 1.0,
         "real_kana_seed": args.seed,
         "rotate": 3.0,
         "wobble": 0.05,

@@ -115,7 +115,6 @@ class SyntheticDataGenerator:
         background_df=None,
         kana_bank=None,
         real_kana=False,
-        real_kana_prob=None,
     ):
         self.vocab, self.hiragana, self.katakana = get_charsets()
         self.vocab_set = set(self.vocab.tolist())
@@ -163,7 +162,6 @@ class SyntheticDataGenerator:
             background_df=background_df,
             kana_bank=kana_bank,
             real_kana=real_kana,
-            real_kana_prob=real_kana_prob,
         )
         self._pool_cache = {}
         self._lang_font_cache: dict = {}

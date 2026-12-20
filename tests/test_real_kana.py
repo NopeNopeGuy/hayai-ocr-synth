@@ -553,7 +553,6 @@ def test_offline_pipeline_and_renderer(tmp_path):
         "text_color": "black",
         "color_mode": "solid",
         "real_kana": True,
-        "real_kana_prob": 1.0,
         "real_kana_seed": 1,
         "rotate": 0.0,
         "wobble": 0.0,
@@ -611,7 +610,7 @@ def test_small_kana_use_smaller_target_height(tmp_path):
     bank = _make_bank(tmp_path, cfg=cfg)
     font = ImageFont.truetype(FONT, 48)
     ops = [{"kind": "char", "ch": ch, "cx": 0.0, "cy": 0.0, "font": font} for ch in "かっ"]
-    stats = attach_real_kana(ops, bank, cfg=bank.cfg, rng=np.random.default_rng(0), probability=1.0)
+    stats = attach_real_kana(ops, bank, cfg=bank.cfg, rng=np.random.default_rng(0))
     assert stats["attached"] == 2
     heights = {op["ch"]: op["kana"]["target_height"] for op in ops}
     assert heights["っ"] < heights["か"] * 0.7
@@ -635,11 +634,11 @@ def test_identity_aspect_is_eligible_but_warped_ops_are_not(tmp_path):
     warped = [{**base, "ch": "い", "persp": 0.0, "aspect": (1.4, 0.8)}]
     perspectives = [{**base, "ch": "い", "persp": 0.2}]
     for op in (*warped, *perspectives):
-        stats = attach_real_kana([op], bank, cfg=bank.cfg, rng=np.random.default_rng(0), probability=1.0)
+        stats = attach_real_kana([op], bank, cfg=bank.cfg, rng=np.random.default_rng(0))
         assert stats["attached"] == 0
         assert "kana" not in op
 
-    stats = attach_real_kana(flat, bank, cfg=bank.cfg, rng=np.random.default_rng(0), probability=1.0)
+    stats = attach_real_kana(flat, bank, cfg=bank.cfg, rng=np.random.default_rng(0))
     assert stats["attached"] == 1
     assert "kana" in flat[0]
 
