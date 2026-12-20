@@ -413,9 +413,11 @@ def _samples():
         # SFX keeps its fonts unless ``real_kana_sfx`` is set; warped SFX
         # (persp/aspect) still falls back because the bank cannot be matched
         # to a perspective transform, so this one stays flat.
+        # Hiragana (not katakana ドキドキ): the Kuzushiji bank this showcase is
+        # generated from is hiragana-only and cannot attach katakana glyphs.
         (
             "32_sfx_real_kana.png",
-            ["ドキドキ"],
+            ["どきどき"],
             _sfx_base(
                 font_size=72,
                 vertical=True,
