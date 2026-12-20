@@ -281,6 +281,105 @@ def _stage_backgrounds_to_tmp(cache_bg_dir: Path) -> Path:
     return tmp_bg
 
 
+def _resolve_real_kana(
+    language: str,
+    real_kana_mode: str,
+    kuzushiji_per_label: int,
+    fetch_kuzushiji_kanji: bool,
+    real_kana_root_override: str = "",
+) -> Path | None:
+    """Fetch Kuzushiji datasets and build/cache the real-kana bank on /cache.
+
+    The bank is built from Kuzushiji-49 hiragana (``kuzushiji``); the
+    Kuzushiji-Kanji tar (``kuzushiji-kanji``) is downloaded and cached too.
+    Kanji glyphs cannot be used by the kana-only bank today, so they are not
+    converted (``kanji_per_label=0`` in the builder).  Returns the bank root
+    on the volume, or ``None`` when real kana is off / language is not ``ja``.
+    """
+    if real_kana_root_override and Path(real_kana_root_override).is_dir():
+        print(f"Using real_kana_root_override: {real_kana_root_override}")
+        return Path(real_kana_root_override).resolve()
+    if real_kana_mode == "false":
+        return None
+    if language != "ja":
+        if real_kana_mode == "true":
+            print("WARNING: real_kana=true only applies to language='ja'; skipping Kuzushiji bank fetch.")
+        return None
+
+    from manga_ocr_dev.real_kana.kuzushiji import bank_is_current, build_kuzushiji_bank, ensure_kuzushiji_datasets
+
+    cache_dir = CACHE_MOUNT / "kuzushiji"
+    bank_dest = CACHE_MOUNT / "real_kana_kuzushiji"
+    print(f"Fetching/verifying Kuzushiji datasets in {cache_dir}...")
+    ensure_kuzushiji_datasets(cache_dir, include_test=True, include_kanji=fetch_kuzushiji_kanji)
+    if bank_is_current(
+        bank_dest,
+        cache_dir=cache_dir,
+        per_label=kuzushiji_per_label,
+        include_test=True,
+        include_kanji=fetch_kuzushiji_kanji,
+        kanji_per_label=0,
+    ):
+        print(f"Reusing cached Kuzushiji real-kana bank at {bank_dest}")
+        return bank_dest.resolve()
+
+    print(f"Building Kuzushiji real-kana bank at {bank_dest} (per_label={kuzushiji_per_label})...")
+    marker = build_kuzushiji_bank(
+        cache_dir,
+        bank_dest,
+        per_label=kuzushiji_per_label,
+        include_test=True,
+        include_kanji=fetch_kuzushiji_kanji,
+        kanji_per_label=0,
+    )
+    print(f"Kuzushiji bank built: {marker['counts']} ({marker['manifest_rows']:,} glyphs)")
+    # A rebuilt bank invalidates any tar staged from the previous build.
+    (CACHE_MOUNT / "real_kana_kuzushiji.tar").unlink(missing_ok=True)
+    cache_vol.commit()
+    return bank_dest.resolve()
+
+
+def _stage_real_kana_to_tmp(cache_bank_root: Path) -> Path:
+    """Stage the Kuzushiji bank from /cache to /tmp (tar fast-path, like backgrounds)."""
+    from manga_ocr_dev.real_kana.kuzushiji import marker_fingerprint
+
+    tmp_bank = Path("/tmp/real_kana_kuzushiji")
+    fingerprint = marker_fingerprint(cache_bank_root)
+    marker = tmp_bank / ".staged"
+    if marker.is_file() and marker.read_text(encoding="utf-8").strip() == fingerprint and (tmp_bank / "manifest.jsonl").is_file():
+        print(f"Reusing already-staged local real-kana bank at {tmp_bank}")
+        return tmp_bank
+
+    if tmp_bank.exists():
+        shutil.rmtree(tmp_bank)
+    tmp_bank.mkdir(parents=True, exist_ok=True)
+    cache_tar = CACHE_MOUNT / "real_kana_kuzushiji.tar"
+
+    # The cached tar only ever holds the Kuzushiji-built bank (non-empty fingerprint);
+    # an override bank is always copied directly.
+    if fingerprint and cache_tar.is_file():
+        print(f"Extracting {cache_tar} -> {tmp_bank}...")
+        subprocess.check_call(["tar", "-xf", str(cache_tar), "-C", str(tmp_bank)])
+    else:
+        print(f"Staging real-kana bank {cache_bank_root} -> {tmp_bank}...")
+        subprocess.check_call(["cp", "-a", f"{cache_bank_root}/.", str(tmp_bank)])
+        if not fingerprint:
+            marker.write_text(fingerprint, encoding="utf-8")
+            print(f"Staged real-kana bank to local SSD: {tmp_bank}")
+            return tmp_bank
+        # Pack once so future startups extract in seconds instead of copying thousands of PNGs.
+        tmp_tar = Path("/tmp/real_kana_kuzushiji.tar")
+        print(f"Packing {cache_tar} for instant future startups...")
+        subprocess.check_call(["tar", "-cf", str(tmp_tar), "-C", str(tmp_bank), "."])
+        shutil.copyfile(tmp_tar, cache_tar)
+        tmp_tar.unlink(missing_ok=True)
+        cache_vol.commit()
+
+    marker.write_text(fingerprint, encoding="utf-8")
+    print(f"Staged real-kana bank to local SSD: {tmp_bank}")
+    return tmp_bank
+
+
 def _stage_lines_if_streamable(lines_spec: str, n_images: int, seed: int = 42) -> str:
     """Cache Wikipedia / OpenSubtitles streams to /cache/lines and /tmp."""
     streamers = {
@@ -395,6 +494,11 @@ def run_notebook_pipeline(
     dakuten_char: str = "auto",
     line_join: str = "auto",
     apply_repo_normalize: bool = True,
+    real_kana: str = "auto",
+    real_kana_prob: float = -1.0,
+    kuzushiji_per_label: int = 200,
+    fetch_kuzushiji_kanji: bool = True,
+    real_kana_root_override: str = "",
 ) -> dict:
     import pyarrow.parquet as pq
     from huggingface_hub import HfApi, login
@@ -406,6 +510,10 @@ def run_notebook_pipeline(
     os.environ["NUMEXPR_NUM_THREADS"] = "1"
 
     cache_vol.reload()
+
+    real_kana = str(real_kana or "auto").strip().lower()
+    if real_kana not in ("auto", "true", "false"):
+        raise ValueError(f"real_kana must be 'auto', 'true' or 'false', got {real_kana!r}")
 
     edgecase_active = bool(edgecase_mode and edgecase_mode.strip().lower() not in ("off", "none", "false"))
     if edgecase_active and language != "ja":
@@ -455,6 +563,28 @@ def run_notebook_pipeline(
     )
     resolved_bg_dir = _stage_backgrounds_to_tmp(cache_bg_dir)
     os.environ["BACKGROUND_ANIMETEXT_DIR"] = str(resolved_bg_dir)
+
+    # Real handwritten kana (ja only): fetch Kuzushiji-49 + Kuzushiji-Kanji from
+    # CODH, build the kana bank on /cache, and stage it to /tmp like fonts/backgrounds.
+    cache_kana_bank = _resolve_real_kana(
+        language=language,
+        real_kana_mode=real_kana,
+        kuzushiji_per_label=kuzushiji_per_label,
+        fetch_kuzushiji_kanji=fetch_kuzushiji_kanji,
+        real_kana_root_override=real_kana_root_override,
+    )
+    resolved_kana_bank = _stage_real_kana_to_tmp(cache_kana_bank) if cache_kana_bank else None
+    if resolved_kana_bank is not None:
+        os.environ["REAL_KANA_ROOT"] = str(resolved_kana_bank)
+        from manga_ocr_dev.real_kana.bank import KanaBank
+
+        bank_stats = KanaBank.load(resolved_kana_bank).stats()
+        print(
+            f"Real-kana bank ready: {bank_stats['real']:,} glyphs, {bank_stats['labels']} labels "
+            f"at {resolved_kana_bank}"
+        )
+        if not bank_stats["real"]:
+            raise RuntimeError(f"Real-kana bank at {resolved_kana_bank} contains no glyphs.")
 
     # Sanity check generator
     from manga_ocr_dev.synthetic_data_generator.generator import SyntheticDataGenerator
@@ -585,12 +715,17 @@ def run_notebook_pipeline(
         "--fonts-root", str(resolved_fonts_root),
         "--vertical", resolved_vertical,
         "--bubble", bubble,
+        "--real-kana", real_kana,
         "--color", color,
         "--irregular", irregular,
         "--hard-ink", hard_ink,
         "--jpeg-quality", str(jpeg_quality),
         "--seed", str(seed),
     ]
+    if resolved_kana_bank is not None:
+        common += ["--kana-bank", str(resolved_kana_bank)]
+    if real_kana_prob >= 0:
+        common += ["--real-kana-prob", str(real_kana_prob)]
     if bubble_prob >= 0:
         common += ["--bubble-prob", str(bubble_prob)]
     if tight:
@@ -629,6 +764,8 @@ def run_notebook_pipeline(
         "language": language,
         "template": crop_preset,
         "lines": lines_spec,
+        "kana_bank": str(resolved_kana_bank) if resolved_kana_bank else None,
+        "real_kana": real_kana,
         "run_id": run_id,
         "n_images": n_images,
         "rows_per_shard": rows_per_shard,
@@ -834,6 +971,10 @@ def main(
     dakuten_char: str = "auto",
     line_join: str = "auto",
     apply_repo_normalize: bool = True,
+    real_kana: str = "auto",
+    real_kana_prob: float = -1.0,
+    kuzushiji_per_label: int = 200,
+    fetch_kuzushiji_kanji: bool = True,
 ):
     ec_clean = edgecase_mode.strip().lower() if edgecase_mode else ""
     if ec_clean and ec_clean not in ("off", "none", "false") and ec_clean not in VALID_EDGECASE_MODES:
@@ -873,6 +1014,10 @@ def main(
         dakuten_char=dakuten_char,
         line_join=line_join,
         apply_repo_normalize=apply_repo_normalize,
+        real_kana=real_kana,
+        real_kana_prob=real_kana_prob,
+        kuzushiji_per_label=kuzushiji_per_label,
+        fetch_kuzushiji_kanji=fetch_kuzushiji_kanji,
     )
     preview_bytes = result.pop("preview_bytes", None)
     preview_name = result.pop("preview_filename", None)

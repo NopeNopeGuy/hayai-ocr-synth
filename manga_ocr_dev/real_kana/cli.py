@@ -422,6 +422,41 @@ def cmd_run(args: argparse.Namespace) -> None:
     print(json.dumps({"manifest_rows": len(rows), "audit": audit_bank(cfg.root, cfg)}, ensure_ascii=False, indent=2))
 
 
+def cmd_kuzushiji(args: argparse.Namespace) -> None:
+    from manga_ocr_dev.real_kana.kuzushiji import (
+        bank_is_current,
+        build_kuzushiji_bank,
+        ensure_kuzushiji_datasets,
+    )
+
+    cfg = _cfg(args)
+    cache_dir = Path(args.cache_dir).expanduser() if getattr(args, "cache_dir", None) else cfg.root / "kuzushiji_cache"
+    include_test = not getattr(args, "no_test", False)
+    include_kanji = not getattr(args, "no_kanji", False)
+    if not getattr(args, "no_download", False):
+        ensure_kuzushiji_datasets(cache_dir, include_test=include_test, include_kanji=include_kanji)
+    if not getattr(args, "force", False) and bank_is_current(
+        cfg.root,
+        cache_dir=cache_dir,
+        per_label=args.per_label,
+        include_test=include_test,
+        include_kanji=include_kanji,
+        kanji_per_label=args.kanji_per_label,
+    ):
+        print(json.dumps({"reused": str(cfg.root), "cache_dir": str(cache_dir)}, ensure_ascii=False, indent=2))
+        return
+    marker = build_kuzushiji_bank(
+        cache_dir,
+        cfg.root,
+        per_label=args.per_label,
+        include_test=include_test,
+        include_kanji=include_kanji,
+        kanji_per_label=args.kanji_per_label,
+        cfg=cfg,
+    )
+    print(json.dumps({"bank": str(cfg.root), "cache_dir": str(cache_dir), **marker}, ensure_ascii=False, indent=2))
+
+
 def cmd_render_demo(args: argparse.Namespace) -> None:
     from PIL import Image
 
@@ -635,6 +670,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mercury-retries", type=int, default=argparse.SUPPRESS)
     p.add_argument("--limit", type=int, default=argparse.SUPPRESS)
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("kuzushiji", help="fetch CODH Kuzushiji-49 + Kuzushiji-Kanji and build the bank directly")
+    p.add_argument("--cache-dir", default=None, help="dataset cache (default: <root>/kuzushiji_cache)")
+    p.add_argument("--per-label", type=int, default=200, help="max glyphs per kana label (0 = unlimited)")
+    p.add_argument("--kanji-per-label", type=int, default=0, help="max glyphs per kanji in kanji_glyphs/ (0 = none)")
+    p.add_argument("--no-test", action="store_true", help="train split only")
+    p.add_argument("--no-kanji", action="store_true", help="do not download/scan the kuzushiji-kanji tar")
+    p.add_argument("--no-download", action="store_true", help="use existing cache-dir files only")
+    p.add_argument("--force", action="store_true", help="rebuild even when the cached bank is current")
+    p.set_defaults(func=cmd_kuzushiji)
 
     p = sub.add_parser("render-demo", help="render a sample with the installed bank")
     p.add_argument("--text", default="おはよう")

@@ -136,6 +136,53 @@ harvest filter, and `--no-verify` to skip the paid verifier. Every stage
 is resumable (`meta.json`, `verify_<stage>.json`); pass `--no-resume` to redo.
 Stage limits are for smoke tests, not production size.
 
+### Fast path: Kuzushiji datasets (no harvesting/segmentation)
+
+`manga_ocr_dev/real_kana/kuzushiji.py` builds the same bank format directly
+from the CODH Kuzushiji datasets — ready-made, labelled handwritten character
+crops, so no detector/recognizer (and no API keys) are needed. The datasets
+are CC BY-SA 4.0 ("KMNIST Dataset", CODH, adapted from the Kuzushiji Dataset
+by NIJL and others); keep the attribution when redistributing a built bank.
+
+```bash
+# download Kuzushiji-49 + Kuzushiji-Kanji into <root>/kuzushiji_cache and build
+python -m manga_ocr_dev.real_kana kuzushiji --per-label 200
+python -m manga_ocr_dev.real_kana kuzushiji --per-label 200 --no-kanji  # skip the 310 MB kanji tar
+python -m manga_ocr_dev.real_kana kuzushiji --kanji-per-label 4        # also convert kanji glyphs
+```
+
+- **Kuzushiji-49** (`k49-*.npz` + classmap, 28×28): bright ink on black, so the
+  pixel values are the alpha mask. Glyphs are trimmed to their ink bounding
+  box and written as `glyphs/<kana>/k49-<split>-<index>.png`; the iteration
+  mark `ゝ` is excluded. There is no katakana/small kana in this dataset —
+  missing small kana are derived from full-size glyphs by `KanaBank`.
+  `--per-label` caps glyphs per kana (picked evenly over each label's
+  examples; train + test splits are both used by default).
+- **Kuzushiji-Kanji** (`kkanji.tar`, 64×64 PNGs under `kkanji2/U+XXXX/`): the
+  bank replaces kana only, so kanji glyphs are **not** loaded by the renderer.
+  The tar is fetched/cached whenever kanji is enabled; `--kanji-per-label N`
+  additionally converts up to N glyphs per kanji into `kanji_glyphs/<kanji>/`
+  for future use. Any kana-coded folders in the tar do enter `glyphs/`.
+
+Downloads are atomic and cached; re-running reuses the bank while
+`kuzushiji_bank.json` (parameters + source sha256) still matches the cache.
+
+**Modal:** `modal/modal_app.py` fetches both datasets onto the `/cache`
+volume, builds the bank (`kuzushiji_per_label`, default 200), stages it to
+`/tmp`, sets `REAL_KANA_ROOT`, and passes `--kana-bank`/`--real-kana` to the
+generator for Japanese runs:
+
+```bash
+modal run modal/modal_app.py --language ja --real-kana auto --kuzushiji-per-label 200
+modal run modal/modal_app.py --language ja --real-kana true --real-kana-prob 0.6
+modal run modal/modal_app.py --language ja --real-kana false   # fonts only, no fetch
+modal run modal/modal_app.py --language ja --fetch-kuzushiji-kanji false  # skip kanji tar
+```
+
+`--real-kana auto` (the default) enables real kana for the `handwritten`
+preset whenever a bank is supplied, matching the local CLI. Non-Japanese runs
+skip the fetch entirely.
+
 ### Harvest filters
 
 `harvest` applies the article's metadata filters before decoding pixels:
@@ -345,6 +392,8 @@ assets/handwriting/
   upscaled/<crop_id>/verify_upscaled_sheet.png  # what the verifier saw
   glyphs/<kana>/<glyph_id>.png       # final upright glyphs
   glyphs/<kana>/<glyph_id>.json      # sidecar: stroke width, angle, hash…
+  kanji_glyphs/<kanji>/<id>.png      # Kuzushiji-Kanji glyphs (not used by the kana renderer)
+  kuzushiji_bank.json                # Kuzushiji build parameters + source hashes (if built that way)
   quarantine/                        # rejected crops, kept for inspection
   review/                            # per-label human review sheets
   vision_cache/                      # cached verifier responses
@@ -484,7 +533,10 @@ to the output directory.
 ## Limitations
 
 - The repository ships an **empty** bank. Nothing is downloaded at render
-  time; run the pipeline to create one.
+  time; run the pipeline (or the Kuzushiji fast path above, which Modal uses)
+  to create one. Kuzushiji glyphs are classical cursive forms — a different
+  style from modern manga hand lettering, so treat the Kuzushiji bank as a
+  distinct handwriting source, not a drop-in replacement for a mined bank.
 - The local model is an 11M-parameter OCR model. It occasionally merges two
   kana or drops a faint one; the verifier catches some of these, but a reviewed
   bank is better than an unreviewed one. Keep an eye on `sequence_match` in
