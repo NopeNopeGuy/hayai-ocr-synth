@@ -39,7 +39,7 @@ concurrency:
 jobs:
   detect:
     name: Detect affected splits
-    runs-on: ubuntu-latest
+    runs-on: warp-ubuntu-latest-x64-4x
     outputs:
       has_splits: ${{ steps.detect.outputs.has_splits }}
       splits: ${{ steps.detect.outputs.splits }}
