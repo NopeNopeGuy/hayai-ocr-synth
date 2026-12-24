@@ -539,15 +539,30 @@ def run_notebook_pipeline(
         raise ValueError(f"real_kana must be 'auto', 'true' or 'false', got {real_kana!r}")
 
     edgecase_active = bool(edgecase_mode and edgecase_mode.strip().lower() not in ("off", "none", "false"))
-    if edgecase_active and language != "ja":
+    ec_lower = edgecase_mode.strip().lower() if edgecase_active else ""
+    ko_edgecase_active = edgecase_active and (
+        language == "ko"
+        or ec_lower.startswith("ko_")
+        or ec_lower == "korean_edgecases"
+        or split == "korean_edgecases"
+    )
+    if ko_edgecase_active:
+        language = "ko"
+    elif edgecase_active and language != "ja":
         print(f"edgecase_mode={edgecase_mode!r} targets Japanese edge cases; switching language {language!r} -> 'ja'.")
         language = "ja"
 
     if split == "auto":
         default_splits = {"zh": "chinese", "ko": "korean", "en": "english", "ja": "japanese"}
         split = default_splits.get(language, "multilingual")
-        if edgecase_active:
-            suffix = edgecase_mode.strip().lower()
+        if ko_edgecase_active:
+            split = (
+                "korean_edgecases"
+                if ec_lower in ("all", "both", "edgecases", "ko_all", "ko_edgecases", "korean_edgecases")
+                else f"korean_{ec_lower.removeprefix('ko_')}"
+            )
+        elif edgecase_active:
+            suffix = ec_lower
             split = f"{split}_edgecases" if suffix in ("all", "both", "edgecases") else f"{split}_{suffix}"
         elif crop_preset == "sfx" or lines_mode == "sfx":
             split = f"{split}_sfx"
@@ -650,6 +665,39 @@ def run_notebook_pipeline(
             print(f"override_previous (run): removed {removed} local shard(s) for run_id={run_id!r}.")
         cache_vol.commit()
         resume = False
+
+    if ko_edgecase_active:
+        from manga_ocr_dev.synthetic_data_generator.edgecases_ko import run_ko_edgecase_pipeline
+
+        return run_ko_edgecase_pipeline(
+            edgecase_mode=ec_lower,
+            repo_dir=repo_dir,
+            resolved_fonts_root=resolved_fonts_root,
+            resolved_bg_dir=resolved_bg_dir,
+            cache_lines_dir=CACHE_MOUNT / "lines",
+            out_path=out_path,
+            hf_dataset=hf_dataset,
+            hf_token=hf_token,
+            split=split,
+            run_id=run_id,
+            n_images=n_images,
+            rows_per_shard=rows_per_shard,
+            workers=workers,
+            seed=seed,
+            jpeg_quality=jpeg_quality,
+            lines_path=lines_path,
+            resume=resume,
+            override_previous=override_previous,
+            override_scope=override_scope,
+            preview_n=preview_n,
+            skip_preview=skip_preview,
+            preview_only=preview_only,
+            push_to_hub=push_to_hub,
+            update_card=update_card,
+            dry_run_card=dry_run_card,
+            commit_fn=cache_vol.commit,
+            run_script_fn=_run_script,
+        )
 
     if edgecase_active:
         try:
@@ -959,6 +1007,24 @@ VALID_EDGECASE_MODES = (
     "anthology_afterword",
     "anthology_colophon",
     "anthology_preview",
+    "ko_all",
+    "ko_edgecases",
+    "korean_edgecases",
+    "ko_vertical_sfx",
+    "ko_vertical",
+    "ko_sfx",
+    "ko_color_wash",
+    "ko_tinted",
+    "ko_shout_burst",
+    "ko_shout",
+    "ko_tilted_sfx",
+    "ko_tilted",
+    "ko_floating_sfx",
+    "ko_floating",
+    "ko_vertical_dialogue",
+    "ko_webtoon_color",
+    "ko_webtoon",
+    "ko_hard_scan",
 )
 
 

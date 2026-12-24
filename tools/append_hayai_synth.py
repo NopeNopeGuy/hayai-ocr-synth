@@ -62,12 +62,14 @@ DEFAULT_DIALOGUE_DATASET = "JustANormalTinkerer/Japanese-Dialogue-Dataset"
 DEFAULT_NOVEL_DATASET = "OmniAICreator/Japanese-Novels-23M"
 SPLITS = (
     "japanese",
+    "japanese_edgecases",
     "sfx",
     "handwritten",
     "chinese",
     "chinese_sfx",
     "korean",
     "korean_sfx",
+    "korean_edgecases",
     "english",
     "english_sfx",
 )
@@ -84,12 +86,14 @@ PRESETS = (
 )
 AUTO_PRESET = {
     "japanese": "dialogue",
+    "japanese_edgecases": "mixed",
     "sfx": "sfx",
     "handwritten": "handwritten",
     "chinese": "dialogue",
     "chinese_sfx": "sfx",
     "korean": "dialogue",
     "korean_sfx": "sfx",
+    "korean_edgecases": "sfx",
     "english": "dialogue",
     "english_sfx": "sfx",
 }

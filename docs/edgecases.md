@@ -4,6 +4,7 @@ Two modules extend the base renderer with hard real-world manga OCR failure mode
 
 - `manga_ocr_dev/synthetic_data_generator/edgecases.py` — attached voicing marks, geometric warps, non-round bubbles, print/scan artifacts, targeted builders, and the sharded HF Parquet runner (`run_edgecase_pipeline`).
 - `manga_ocr_dev/synthetic_data_generator/edgecases_extra.py` — bouten emphasis marks, split bubbles, ink-weight stress, narration bars, webtoon pastel + chroma bleed, steep rotation, mixed vertical scripts, back-page bleed-through, hard negatives (`transcription == ""`), and anthology OCR crops.
+- `manga_ocr_dev/synthetic_data_generator/edgecases_ko.py` — Korean manhwa/webtoon edge-case split (`korean_edgecases`): vertical condensed brush Hangul SFX (spiky shout bubbles and thick white halos), monochrome/duotone color-wash tinted panels, irregular shout bursts, steeply tilted SFX, floating handwritten SFX, vertical Korean dialogue, pastel webtoon chroma bleed, and hard scan warps.
 
 ## Running via Modal
 
@@ -15,7 +16,12 @@ modal run modal/modal_app.py --edgecase-mode all --n-images 100000
 modal run modal/modal_app.py --edgecase-mode dense_block --n-images 20000
 modal run modal/modal_app.py --edgecase-mode hard_negative --n-images 5000
 modal run modal/modal_app.py --edgecase-mode anthology --n-images 15000
+# Anthology crop
 modal run modal/modal_app.py --edgecase-mode anthology_colophon --n-images 2000
+
+# Korean manhwa/webtoon edge-case split (`korean_edgecases`)
+modal run modal/modal_app.py --language ko --edgecase-mode ko_all --n-images 50000
+modal run modal/modal_app.py --language ko --edgecase-mode ko_color_wash --n-images 10000
 ```
 
 Supported `--edgecase-mode` values:
@@ -50,7 +56,27 @@ Pass any of these to `Renderer.render(lines, override_css_params=...)`:
 - **Warps:** `hard_warp` (bool), `perspective` (bool or float `0–0.42`), `perspective_mode` (`auto|keystone|tilt|trapezoid|extreme`), `warp_curve` (bool or float `0–0.28`), `warp_curve_mode` (`auto|curl_x|curl_y|barrel|pincushion|wave`), `block_rotate` (deg), `motion_blur` (bool or kernel size), `gutter_shadow` (bool or float).
 - **Bubbles & layout:** `bubble_style` (`round|shout|thought|whisper|tremble`), `bubble_alpha` (`0.45–1.0`), `dialogue_wave` (float em amplitude), `taper_end_prob` (float), `bouten` (bool), `bouten_prob` (float).
 - **Borders & framing:** `spiky_border` (bool — hatched corner lobes kept strictly outside `ink_box`), `frame_border` (bool), `panel_gutter` (bool), `split_bubble` (bool), `narration_bar` (`underline|double_rule`), `edge_bleed` (bool).
-- **Print/scan/color artifacts:** `hard_scan` (bool), `moire` (bool or float), `fold_crease` (bool or float), `scanner_dust` (bool or float), `photocopy` (bool), `ordered_dither` (bool), `chromatic_aberration` (bool), `ink_weight` (`bleed|thin|auto`), `backpage_bleed` (bool or float), `chroma_bleed` (bool).
+- **Print/scan/color artifacts:** `hard_scan` (bool), `moire` (bool or float), `fold_crease` (bool or float), `scanner_dust` (bool or float), `photocopy` (bool), `ordered_dither` (bool), `chromatic_aberration` (bool), `ink_weight` (`bleed|thin|auto`), `backpage_bleed` (bool or float), `chroma_bleed` (bool), `color_tint` (name, `#rrggbb`, or BGR tuple), `color_tint_strength` (`0–1`), `keep_color` (bool), `sfx_base_aspect` (`(ax, ay)` base glyph scaling).
+
+## Korean edge-case modes (`korean_edgecases`)
+
+Pass `--language ko --edgecase-mode <mode>` to `modal/modal_app.py`:
+
+| Mode | Aliases | What it generates |
+|---|---|---|
+| `ko_all` | `ko_edgecases`, `korean_edgecases`, `all` | Weighted mix of all Korean modes below (favoring vertical/color-wash/tilted SFX) |
+| `ko_vertical_sfx` | `ko_vertical`, `ko_sfx` | Tall condensed vertical Hangul SFX inside spiky shout bubbles or with thick white halos |
+| `ko_color_wash` | `ko_tinted` | Korean SFX/dialogue on crimson/red/pink/magenta/blue monochrome-tinted webtoon panels |
+| `ko_shout_burst` | `ko_shout` | Bold irregular Korean exclamations inside jagged starburst shout bubbles |
+| `ko_tilted_sfx` | `ko_tilted` | Steeply diagonal (`±18–48°`) white-outlined floating Hangul SFX over busy/tinted art |
+| `ko_floating_sfx` | `ko_floating` | Smaller handwritten colored + white-outlined floating SFX |
+| `ko_vertical_dialogue` | — | Vertical Korean speech bubbles and narration boxes from corpus lines |
+| `ko_webtoon_color` | `ko_webtoon` | Pastel/chromatic Korean webtoon text with 4:2:0 chroma bleed |
+| `ko_hard_scan` | — | Korean vertical SFX/dialogue with moiré, fold crease, dust, and hard warps |
+
+## Manual CI split regeneration
+
+`.github/workflows/regenerate-hf-splits.yml` is triggered **manually only** (`workflow_dispatch`, no `push` trigger) and runs directly on GitHub Actions (**no Modal**). It uses `tools/detect_affected_splits.py` to determine which splits in `JustANormalTinkerer/hayai-synth-multilingual` are affected (or accepts an explicit `splits` input such as `korean_edgecases` or `all`), then runs `tools/run_ci_split.py` to fetch fonts/backgrounds from Hugging Face, generate parquet shards, and atomically replace each affected split using the `HF_TOKEN` repository secret.
 
 Applied transforms are recorded in `params["applied_warps"]`.
 

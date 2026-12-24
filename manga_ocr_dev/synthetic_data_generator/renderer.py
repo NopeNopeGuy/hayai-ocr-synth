@@ -464,6 +464,8 @@ def _maybe_multicolor(params, text_color, sfx=False):
 
 
 def _params_are_color(params):
+    if params.get("keep_color") or params.get("color_tint"):
+        return True
     mode = str(params.get("color_mode", "solid"))
     if mode in ("per_line", "per_char"):
         return True
@@ -1094,6 +1096,13 @@ class Renderer:
             params["applied_warps"] = warp_info
             # Track effective scale change if warp expanded canvas before max_size clamp
             pre_scale_h, pre_scale_w = img.shape[:2]
+        color_tint = params.get("color_tint")
+        if color_tint:
+            from manga_ocr_dev.synthetic_data_generator.edgecases_ko import apply_color_tint_bgr
+
+            if img.ndim == 2:
+                img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+            img = apply_color_tint_bgr(img, color_tint, strength=params.get("color_tint_strength"))
         max_sz = int(params.get("max_size") or self.max_size)
         if max(img.shape[:2]) > max_sz:
             scale_dn = float(max_sz) / max(pre_scale_h, pre_scale_w)
@@ -1241,6 +1250,7 @@ class Renderer:
                 wobble=float(params.get("sfx_wobble", 0.05)),
                 small_kana=bool(params.get("small_kana", True)),
                 aspect=float(params.get("sfx_aspect", 0.0)),
+                base_aspect=params.get("sfx_base_aspect"),
             )
         elif irregular:
             width, height, ops = self._layout_irregular(
@@ -2048,6 +2058,7 @@ class Renderer:
         wobble=0.05,
         small_kana=True,
         aspect=0.0,
+        base_aspect=None,
     ):
         n_lines = max(1, len(parsed))
         line_scales = [float(np.random.uniform(*SFX_LINE_SCALE_RANGE)) for _ in range(n_lines)]
@@ -2057,6 +2068,7 @@ class Renderer:
         amp_em = abs(float(curve_amp))
         persp_max = abs(float(persp))
         aspect_max = abs(float(aspect))
+        base_ax, base_ay = (float(base_aspect[0]), float(base_aspect[1])) if base_aspect else (1.0, 1.0)
         rot_max = abs(float(rotate))
         wob_em = abs(float(wobble))
         mode = str(curve) if str(curve) in SFX_CURVE_MODES else "arc"
@@ -2082,8 +2094,8 @@ class Renderer:
             angle = float(np.random.uniform(-1.0, 1.0)) * rot_max
             cross = float(np.random.uniform(-1.0, 1.0)) * wob_em * fs
             p = float(np.random.uniform(0.0, 1.0)) * persp_max
-            ax = 1.0 + float(np.random.uniform(-1.0, 1.0)) * aspect_max
-            ay = 1.0 + float(np.random.uniform(-1.0, 1.0)) * aspect_max
+            ax = base_ax * (1.0 + float(np.random.uniform(-1.0, 1.0)) * aspect_max)
+            ay = base_ay * (1.0 + float(np.random.uniform(-1.0, 1.0)) * aspect_max)
             return scaled_font(size), size, angle, cross, p, (ax, ay), base_scale, scale, is_small
 
         def flat_chars(tokens):
@@ -2133,10 +2145,25 @@ class Renderer:
                     ch, fs, prev_scale, cap_ref, cap_mult
                 )
                 cap_ref, cap_mult = (final_scale, 1.0) if was_small else (final_scale, SMALL_KANA_SCALE[1])
-                adv = (cell + sp) if vertical else _advance(font, ch, sp)
+                if vertical:
+                    ch0 = ch[0]
+                    if ch0 in ".,:;'`·":
+                        v_frac = 0.34
+                        asp = (1.0, 1.0)
+                    elif ch0 in "!?~":
+                        v_frac = 0.72
+                    elif ch0 == "…":
+                        v_frac = 0.78
+                    else:
+                        v_frac = 1.0
+                    adv = max(cell * 0.25, cell * v_frac + sp)
+                else:
+                    adv = _advance(font, ch, sp)
                 rad = math.radians(angle)
                 adv = adv * (1.0 + 0.8 * (abs(math.cos(rad)) + abs(math.sin(rad)) - 1.0) + 0.6 * p)
-                adv = adv * (asp[1] if vertical else asp[0]) if aspect_max else adv
+                if aspect_max or base_aspect:
+                    if not (vertical and ch[0] in ".,:;'`·"):
+                        adv = adv * (asp[1] if vertical else asp[0])
                 specs.append([ch, font, cell, adv, angle, cross, p, asp])
                 total += adv
             specs_per_line.append((fs, sp, specs))
@@ -2196,7 +2223,8 @@ class Renderer:
             return width, height, ops
 
         max_cell = max(op.get("cell", font_size) for op in ops)
-        extra = math.ceil(max_cell * 0.9 + amp_em * max(line_fs))
+        asp_pad = max(1.0, base_ax, base_ay)
+        extra = math.ceil(max_cell * 0.9 * asp_pad + amp_em * max(line_fs))
         xs = [op["cx"] for op in ops]
         ys = [op["cy"] for op in ops]
         xmin, xmax = min(xs) - max_cell, max(xs) + max_cell

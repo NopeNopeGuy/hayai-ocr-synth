@@ -1,0 +1,156 @@
+name: Regenerate HF Dataset Splits
+
+on:
+  workflow_dispatch:
+    inputs:
+      splits:
+        description: "Splits to regenerate ('auto', 'all', or comma-separated e.g. 'korean_edgecases,japanese_edgecases')"
+        required: false
+        default: "auto"
+        type: string
+      dry_run:
+        description: "Print planned regeneration commands without running or uploading"
+        required: false
+        default: false
+        type: boolean
+      n_images_override:
+        description: "Optional override for n_images per split (0 keeps defaults)"
+        required: false
+        default: "0"
+        type: string
+      stream_bg_images:
+        description: "Number of AnimeText images to stream for background crops when cache is cold"
+        required: false
+        default: "200"
+        type: string
+      base_ref:
+        description: "Git base ref used when splits='auto' (e.g. 'HEAD~1')"
+        required: false
+        default: "HEAD~1"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: regenerate-hf-splits-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    name: Detect affected splits
+    runs-on: ubuntu-latest
+    outputs:
+      has_splits: ${{ steps.detect.outputs.has_splits }}
+      splits: ${{ steps.detect.outputs.splits }}
+      matrix: ${{ steps.detect.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Detect affected dataset splits
+        id: detect
+        env:
+          BASE_REF: ${{ inputs.base_ref || 'HEAD~1' }}
+          HEAD_SHA: ${{ github.sha }}
+          SPLITS_OVERRIDE: ${{ inputs.splits || 'auto' }}
+          N_IMAGES_OVERRIDE: ${{ inputs.n_images_override || '0' }}
+        run: |
+          python tools/detect_affected_splits.py \
+            --base "$BASE_REF" \
+            --head "$HEAD_SHA" \
+            --splits-override "$SPLITS_OVERRIDE" \
+            --n-images-override "$N_IMAGES_OVERRIDE" \
+            --github-output "$GITHUB_OUTPUT" \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+  regenerate:
+    name: Regenerate ${{ matrix.split }}
+    needs: detect
+    if: needs.detect.outputs.has_splits == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: ${{ fromJson(needs.detect.outputs.matrix) }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system and Python dependencies
+        if: inputs.dry_run != true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libraqm-dev git-lfs
+          git lfs install
+          python -m pip install --upgrade pip
+          pip install -e . "datasets>2.7.0" huggingface_hub pyarrow fire fonttools budoux scipy opencv-python-headless tqdm pillow pandas
+
+      - name: Cache fonts for ${{ matrix.language }}
+        if: inputs.dry_run != true
+        uses: actions/cache@v4
+        with:
+          path: .ci_synth_cache/fonts/${{ matrix.language }}
+          key: fonts-${{ matrix.language }}-v1
+
+      - name: Cache streamed AnimeText backgrounds
+        if: inputs.dry_run != true
+        uses: actions/cache@v4
+        with:
+          path: .ci_synth_cache/animetext_bg
+          key: animetext-bg-${{ inputs.stream_bg_images || '200' }}-v1
+
+      - name: Regenerate split directly on runner
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          SPLIT: ${{ matrix.split }}
+          LANGUAGE: ${{ matrix.language }}
+          N_IMAGES: ${{ matrix.n_images }}
+          ROWS_PER_SHARD: ${{ matrix.rows_per_shard }}
+          CROP_PRESET: ${{ matrix.crop_preset }}
+          EDGECASE_MODE: ${{ matrix.edgecase_mode }}
+          STREAM_BG_IMAGES: ${{ inputs.stream_bg_images || '200' }}
+          HF_DATASET: JustANormalTinkerer/hayai-synth-multilingual
+        run: |
+          CMD=(
+            python tools/run_ci_split.py
+            --split "$SPLIT"
+            --language "$LANGUAGE"
+            --hf-dataset "$HF_DATASET"
+            --crop-preset "$CROP_PRESET"
+            --n-images "$N_IMAGES"
+            --rows-per-shard "$ROWS_PER_SHARD"
+            --stream-bg-images "$STREAM_BG_IMAGES"
+          )
+          if [ -n "$EDGECASE_MODE" ]; then
+            CMD+=(--edgecase-mode "$EDGECASE_MODE")
+          fi
+
+          if [ "$DRY_RUN" = "true" ]; then
+            "${CMD[@]}" --dry-run
+            echo "- \`$SPLIT\`: dry-run (\`${CMD[*]}\`)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::error::HF_TOKEN secret is required to download fonts and upload regenerated splits."
+            exit 1
+          fi
+
+          "${CMD[@]}"
+          echo "- Regenerated \`$SPLIT\` on \`$HF_DATASET\` ($N_IMAGES rows)." >> "$GITHUB_STEP_SUMMARY"

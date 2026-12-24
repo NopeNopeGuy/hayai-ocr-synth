@@ -87,3 +87,4 @@ python -m manga_ocr_dev.synthetic_data_generator.run_generate --help
 - Do not run destructive git operations (`reset --hard`, `clean -fdx`, `gc --prune=now`,
   history rewriting) without explicit user confirmation.
 - Commit messages use prefixes like `feat:`, `fix:`, `refactor:`, `docs:`, `chore:`.
+- **Always commit your changes** once verification passes (unless the user explicitly says not to). Stage only task-related files, keep commits clean and scoped, and do not push to remote unless asked.
