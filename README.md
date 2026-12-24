@@ -1,39 +1,40 @@
 # Manga OCR Better Synth
 
-Fast synthetic training-data generator for Japanese (and multilingual `ja`/`ko`/`zh`/`en`) manga OCR.
+Fast synthetic training-data generator for Japanese and multilingual (`ja`/`ko`/`zh`/`en`) manga and webtoon OCR.
 
-Renders speech bubbles, hand lettering, SFX, dense multi-column edge cases, anthology crops, and hard negatives with **pure Pillow + OpenCV + NumPy** — no browser, no temp files, no subprocesses.
+Renders speech bubbles, hand lettering, SFX, dense multi-column edge cases, Korean webtoon edge cases, anthology crops, and hard negatives using **Pillow, OpenCV, and NumPy**.
 
 ## Key features
 
-- **Fast pure-Pillow/OpenCV renderer** (`~25–30 ms` for typical 3-column bubbles, `~67 ms` for 13-column dense blocks, `~26 ms` for clean 13-column paragraphs on CPU). Includes an LRU glyph-mask cache (`getmask2` + `draw.bitmap`), OpenCV blending/warping, and zero Albumentations overhead.
+- **Fast CPU rendering:** `~25–30 ms` for typical 3-column bubbles, `~67 ms` for 13-column dense blocks, and `~26 ms` for clean 13-column paragraphs, backed by an LRU glyph-mask cache (`getmask2` + `draw.bitmap`) and OpenCV blending/warping.
 - **Rich layouts & typography:**
   - Vertical (`vertical-rl`) and horizontal layouts, `<ruby>` furigana, and `tate-chu-yoko`.
   - Hand-lettered irregular layouts (per-line scale/shift, per-char jitter, wobble, tilt, shrunken small kana, optional trailing kana taper).
   - Whole-block slant/shear and trembling dialogue baselines (`dialogue_wave`).
-  - Dedicated SFX composer with 9 curve modes (`straight`, `arc`, `diagonal`, `wave`, `hill`, `bounce`, `steep`, `zigzag`, `circle`), per-glyph perspective, double outlines, speedlines, and burst balloons.
+  - Dedicated SFX composer with 9 curve modes (`straight`, `arc`, `diagonal`, `wave`, `hill`, `bounce`, `steep`, `zigzag`, `circle`), per-glyph perspective, condensed aspect scaling, double outlines, speedlines, and burst balloons.
 - **Speech bubbles & visual variety:**
   - `round`, `shout` (starburst), `thought` (scalloped cloud), `whisper` (dashed oval), and `tremble` (double-wavy) bubbles, plus translucent fills (`bubble_alpha`) over manga art.
-  - WCAG-checked colors (`solid`, `per_line`, `per_char`) with automatic contrasting outlines.
-- **Hard edge cases, warps, scan artifacts, anthology crops, and hard negatives** ([`docs/edgecases.md`](docs/edgecases.md)):
-  - Dense 8–16 column vertical blocks with organic vowel/exclamation elongation and hatched spiky corner borders.
-  - 4-corner perspective warps (`keystone`, `tilt`, `trapezoid`, `extreme`), curved remaps (`curl_x`, `curl_y`, `barrel`, `pincushion`, `wave`), unclipped centered rotation, gutter shadows, and motion blur.
+  - Contrast-checked colors (`solid`, `per_line`, `per_char`), contrasting outlines, and duotone webtoon color washes (`color_tint`).
+- **Edge cases, warps, scan artifacts, anthology crops, and hard negatives** ([`docs/edgecases.md`](docs/edgecases.md)):
+  - Japanese dense 8–16 column vertical blocks with vowel/exclamation elongation, attached voicing marks, furigana, and hatched spiky corner borders.
+  - Korean manhwa/webtoon edge cases (`korean_edgecases`): tall condensed vertical Hangul SFX inside spiky bubbles or thick white halos, red/pink/colored duotone washes, tilted floating SFX, and vertical Korean dialogue.
+  - 4-corner perspective warps (`keystone`, `tilt`, `trapezoid`, `extreme`), curved remaps (`curl_x`, `curl_y`, `barrel`, `pincushion`, `wave`), centered rotation, gutter shadows, and motion blur.
   - Print/scan artifacts: moiré, fold creases, scanner dust/scratches, Bayer dithering, photocopy crush, chromatic aberration, 4:2:0 chroma bleed, wet-ink bleed / thin dropout, abstract back-page bleed-through, non-glyph bouten (`傍点`), split bubbles, and narration rules.
   - Hard negatives (`transcription == ""`): barcodes, QR codes, empty bubbles, screentone/hair, dotted leader grids, panel gutter noise, and blank starbursts.
   - Anthology OCR crops (`cover`, `toc`, `ad`, `chapter_title`, `character_guide`, `afterword`, `colophon`, `preview`).
-- **Quality & tofu guarantees:**
-  - Three tofu defense layers (`fonts.csv` `FontMap`, live `fontTools` cmap, FreeType raster `is_drawable`), raising `MissingGlyphError` instead of drawing tofu.
-  - Degenerate-crop quality gate rejects blank/invisible ink, low contrast, tiny glyphs, and extreme slivers.
-- **Optional real handwritten-kana bank** ([`docs/real-kana.md`](docs/real-kana.md)): swap eligible kana for cleaned real handwriting (`--real_kana`).
+- **Quality & glyph coverage:**
+  - Three glyph-coverage checks (`fonts.csv` `FontMap`, live `fontTools` cmap, and FreeType raster `is_drawable`) ensure unsupported characters raise `MissingGlyphError`.
+  - Quality gate rejects blank/invisible ink, low contrast, tiny glyphs, and extreme aspect ratios.
+- **Optional real handwritten-kana bank** ([`docs/real-kana.md`](docs/real-kana.md)): substitute eligible kana with cleaned real handwriting (`--real_kana`).
 
 ## Installation
 
 ```bash
-pip install -e ".[dev]"        # package + pytest, ruff
+pip install -e ".[dev]"           # package + pytest, ruff
 pip install -e ".[kana,scoring]"  # optional real-kana pipeline
 ```
 
-Renderer tests use `/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc` (skip if absent). See [`docs/installation.md`](docs/installation.md).
+Renderer tests use `/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc` (skipped if absent). See [`docs/installation.md`](docs/installation.md).
 
 ## Quick start
 
@@ -52,16 +53,16 @@ python -m manga_ocr_dev.synthetic_data_generator.run_generate --package 0 --max_
 python -m manga_ocr_dev.synthetic_data_generator.run_generate --package 0 --split sfx --n_random 50000 --max_workers 16
 ```
 
-### Edge-case generation on Modal
+### Dataset split regeneration
+
+Regenerate splits in `JustANormalTinkerer/hayai-synth-multilingual` directly via [`tools/run_ci_split.py`](tools/run_ci_split.py) or by dispatching the **Regenerate HF Dataset Splits** GitHub Actions workflow (requires `HF_TOKEN`):
 
 ```bash
-modal run modal/modal_app.py --edgecase-mode all --n-images 100000
-modal run modal/modal_app.py --edgecase-mode dense_block --n-images 20000
-modal run modal/modal_app.py --edgecase-mode hard_negative --n-images 5000
-modal run modal/modal_app.py --edgecase-mode anthology --n-images 15000
+python tools/run_ci_split.py --split korean_edgecases --language ko --edgecase-mode ko_all --n-images 50000
+python tools/run_ci_split.py --split japanese_edgecases --language ja --edgecase-mode all --n-images 100000
 ```
 
-See [`docs/edgecases.md`](docs/edgecases.md) for all modes and per-sample parameters.
+See [`docs/edgecases.md`](docs/edgecases.md) for all edge-case modes and per-sample parameters.
 
 ## Python API
 
@@ -80,7 +81,7 @@ img, params = renderer.render(
 )
 ```
 
-For transparent BGRA layers + exact ink masks (no background/degradation), use `Renderer.render_text(..., return_ink_mask=True)` or `SyntheticDataGenerator.render_layer(...)`.
+For transparent BGRA layers and ink masks, use `Renderer.render_text(..., return_ink_mask=True)` or `SyntheticDataGenerator.render_layer(...)`.
 
 ## Testing & linting
 

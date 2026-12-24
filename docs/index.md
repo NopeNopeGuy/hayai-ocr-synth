@@ -1,6 +1,6 @@
 # Manga OCR Better Synth — Documentation
 
-Synthetic Japanese and multilingual (`ja`/`ko`/`zh`/`en`) manga OCR data generator (`manga_ocr_dev`, v0.2.0). Pure Pillow + OpenCV + NumPy, no browser dependencies.
+Synthetic Japanese and multilingual (`ja`/`ko`/`zh`/`en`) manga OCR data generator (`manga_ocr_dev`, v0.2.0) built with Pillow, OpenCV, and NumPy.
 
 ## Where to start
 
@@ -32,6 +32,7 @@ manga_ocr_dev/
     renderer.py                # Pillow + OpenCV renderer (uniform/irregular/SFX + fast glyph cache)
     edgecases.py               # voicing marks, warps, bubbles, scan artifacts, builders, HF pipeline
     edgecases_extra.py         # bouten, split bubbles, ink weight, webtoon, hard negatives, anthology crops
+    edgecases_ko.py            # Korean webtoon edge-case split (vertical SFX, color washes, tilted SFX)
     generator.py               # multilingual SyntheticDataGenerator
     run_generate.py            # multiprocess batch driver (fire CLI)
     sfx_text.py                # procedural SFX composer (ja/ko/zh/en)
@@ -49,6 +50,8 @@ tests/
   test_pil_renderer.py         # renderer core (46 tests)
   test_hard_edgecases.py       # warps, bubble shapes, scan artifacts, builders (34 tests)
   test_edgecases_extra.py      # bouten mask, hard negatives, anthology, extra stress (18 tests)
+  test_edgecases_ko.py         # Korean edge-case modes, color washes, vertical SFX, parquet output (14 tests)
+  test_detect_affected_splits.py # dataset split change detection (9 tests)
   test_multilingual.py         # lang + per-lang generation
   test_real_kana.py            # real-kana pipeline + renderer hook
 synth_samples/generate.py      # 32 seeded showcase PNGs
@@ -57,8 +60,8 @@ AGENTS.md                      # guidance for coding agents
 
 ## Key invariants
 
-- **GT == drawn glyphs.** Ground truth is captured *before* furigana markup is added. Only font-rendered glyphs (including `♡♥★` when in the string) are labeled; decor (bouten, speedlines, bursts, shadows, spiky borders, gutters, back-page bands) never is. Hard negatives emit `""`.
-- **Never truncate labels.** Filter/retry samples instead. Raise `MissingGlyphError` rather than drawing tofu.
-- **Three tofu layers.** `fonts.csv` bitmap (`FontMap`), live `fontTools` cmap, and FreeType raster check (`find_bad_glyphs` / `is_drawable`).
-- **No hardcoded prose.** Text comes from corpora or procedural samplers (numbers/dates/vol codes/SFX patterns).
+- **Ground truth matches drawn glyphs.** Ground truth is captured before furigana markup is added. Only font-rendered glyphs (including `♡♥★` when in the string) are labeled; decor (bouten, speedlines, bursts, shadows, spiky borders, gutters, back-page bands) is unlabeled. Hard negatives emit `""`.
+- **Full labels.** Samples that cannot be rendered completely are filtered or retried, raising `MissingGlyphError` for unsupported glyphs.
+- **Three glyph-coverage checks.** `fonts.csv` bitmap (`FontMap`), live `fontTools` cmap, and FreeType raster check (`find_bad_glyphs` / `is_drawable`).
+- **Corpus and procedural text.** Text is sourced from corpora or procedural samplers (numbers, dates, volume codes, and SFX patterns).
 - **Reproducibility.** Batch workers seed `numpy` + `random` from `crc32(id)`; showcase layouts are seeded.

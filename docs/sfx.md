@@ -1,6 +1,6 @@
 # SFX text (`manga_ocr_dev/synthetic_data_generator/sfx_text.py`, 673 lines)
 
-Procedural unbounded onomatopoeia generator — avoids fixed-lexicon repetition. Every output is vocab/`is_drawable`-gated and tail-decorated, `max_len`-enforced, returning `None` on failure.
+Procedural unbounded onomatopoeia generator. Every output is vocab/`is_drawable`-gated and tail-decorated, `max_len`-enforced, returning `None` on failure.
 
 ## Classes
 

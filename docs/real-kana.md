@@ -233,8 +233,7 @@ remain `status="upscaled"` so `upright` still sees them. By default only
 doubtful glyphs are sent; `--all` audits everything.
 
 Gemini is never used to detect or recognise characters. Raw-stage verification
-is available through `verify --stage raw --all`; the old `review` and
-`segment --review` aliases have been removed.
+is available through `verify --stage raw --all`.
 
 Verification must run before `upright`/`build`. Re-running `upright` removes
 stale final glyphs left by an earlier build (for example a glyph the verifier

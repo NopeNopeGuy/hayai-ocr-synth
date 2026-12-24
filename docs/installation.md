@@ -3,7 +3,7 @@
 ## Requirements
 
 - Python `>=3.9` (`pyproject.toml`)
-- OS: Linux (tested). No browser, no Rust toolchain, no temp-file pipeline.
+- OS: Linux (tested)
 
 ## Core dependencies (`pyproject.toml`)
 
