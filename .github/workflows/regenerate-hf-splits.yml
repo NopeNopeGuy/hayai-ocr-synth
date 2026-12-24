@@ -39,7 +39,7 @@ concurrency:
 jobs:
   detect:
     name: Detect affected splits
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: ubuntu-latest
     outputs:
       has_splits: ${{ steps.detect.outputs.has_splits }}
       splits: ${{ steps.detect.outputs.splits }}
@@ -75,7 +75,7 @@ jobs:
     name: Regenerate ${{ matrix.split }}
     needs: detect
     if: needs.detect.outputs.has_splits == 'true'
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: ubuntu-latest
     timeout-minutes: 360
     strategy:
       fail-fast: false
