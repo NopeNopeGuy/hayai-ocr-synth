@@ -176,6 +176,36 @@ def main(argv: list[str] | None = None) -> int:
     lines_cache = cache_root / "lines"
     ec_mode = (args.edgecase_mode or "").strip().lower()
 
+    if args.split == "japanese_furigana" or ec_mode in ("furigana_all", "ja_furigana", "japanese_furigana"):
+        from manga_ocr_dev.synthetic_data_generator.furigana import run_furigana_pipeline
+
+        run_furigana_pipeline(
+            edgecase_mode=ec_mode or "all",
+            repo_dir=REPO_ROOT,
+            resolved_fonts_root=fonts_dir,
+            resolved_bg_dir=bg_dir,
+            cache_lines_dir=lines_cache,
+            out_path=out_path,
+            hf_dataset=args.hf_dataset,
+            hf_token=hf_token,
+            split=args.split,
+            run_id=run_id,
+            n_images=args.n_images,
+            rows_per_shard=args.rows_per_shard,
+            workers=args.workers,
+            seed=args.seed,
+            jpeg_quality=args.jpeg_quality,
+            resume=False,
+            override_previous=True,
+            override_scope="split",
+            skip_preview=True,
+            preview_only=False,
+            push_to_hub=push_to_hub,
+            update_card=True,
+            run_script_fn=_run_subprocess,
+        )
+        return 0
+
     if ec_mode and ec_mode not in ("off", "none", "false"):
         if args.language == "ko" or ec_mode.startswith("ko_") or args.split == "korean_edgecases":
             from manga_ocr_dev.synthetic_data_generator.edgecases_ko import run_ko_edgecase_pipeline

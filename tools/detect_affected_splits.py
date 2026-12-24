@@ -29,6 +29,7 @@ ALL_SPLITS: tuple[str, ...] = (
     "korean",
     "english",
     "japanese_edgecases",
+    "japanese_furigana",
     "korean_edgecases",
 )
 
@@ -82,6 +83,16 @@ SPLIT_CONFIGS: dict[str, dict] = {
         "edgecase_mode": "all",
         "fonts_fetch_mode": "selected_lang_only",
         "real_kana": "auto",
+    },
+    "japanese_furigana": {
+        "split": "japanese_furigana",
+        "language": "ja",
+        "n_images": 50_000,
+        "rows_per_shard": 20_000,
+        "crop_preset": "dialogue",
+        "edgecase_mode": "furigana_all",
+        "fonts_fetch_mode": "selected_lang_only",
+        "real_kana": "false",
     },
     "korean_edgecases": {
         "split": "korean_edgecases",
@@ -199,6 +210,8 @@ def detect_affected_splits(
 
         if path == "manga_ocr_dev/synthetic_data_generator/edgecases_ko.py":
             _add(("korean_edgecases",), path)
+        elif path == "manga_ocr_dev/synthetic_data_generator/furigana.py":
+            _add(("japanese_furigana",), path)
         elif path == "manga_ocr_dev/synthetic_data_generator/edgecases_extra.py":
             _add(("japanese_edgecases",), path)
         elif path == "manga_ocr_dev/synthetic_data_generator/edgecases.py":

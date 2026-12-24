@@ -1274,6 +1274,7 @@ class Renderer:
                 small_kana=bool(params.get("small_kana", True)),
                 taper_end_prob=float(params.get("taper_end_prob", 0.0)),
                 dialogue_wave=dialogue_wave,
+                stroke_size=stroke_size,
             )
         else:
             ruby_size = max(8, round(font_size * RUBY_SCALE))
@@ -1293,6 +1294,7 @@ class Renderer:
                 pad=pad,
                 text_align=str(params.get("text_align", "left")),
                 dialogue_wave=float(params.get("dialogue_wave", 0.0) or 0.0),
+                stroke_size=stroke_size,
             )
 
         base = Image.new("RGBA", (width, height), bg_rgba)
@@ -1530,6 +1532,110 @@ class Renderer:
         return bank
 
     @staticmethod
+    def _resolve_ruby_layout(groups, ruby_size, *, vertical):
+        """Resolve per-line ruby positions preventing adjacent collisions and edge clipping.
+
+        ``groups`` is a list of dicts produced for one line, each containing:
+        - ``base_ops``: list of base glyph/tcy ops in main-axis order
+        - ``ruby_ops``: list of ruby glyph ops (empty for non-ruby tokens)
+        - ``r_start`` / ``r_end``: ideal ruby span along the main axis (for ruby tokens)
+        - ``b_start`` / ``b_end``: base span along the main axis
+
+        Returns ``(all_ops, span_length)`` shifted so ``min(b_start, r_start) >= 0``.
+        """
+        if not groups:
+            return [], 0.0
+
+        ruby_run_gap = max(3.0, round(ruby_size * 0.30))
+        coord_key = "cy" if vertical else "cx"
+        accum_shift = 0.0
+        prev_r_end: float | None = None
+
+        for grp in groups:
+            if accum_shift:
+                for op in grp["base_ops"]:
+                    op[coord_key] += accum_shift
+                for op in grp["ruby_ops"]:
+                    op[coord_key] += accum_shift
+                grp["b_start"] += accum_shift
+                grp["b_end"] += accum_shift
+                if grp["ruby_ops"]:
+                    grp["r_start"] += accum_shift
+                    grp["r_end"] += accum_shift
+
+            if grp["ruby_ops"]:
+                if prev_r_end is not None:
+                    overlap = (prev_r_end + ruby_run_gap) - grp["r_start"]
+                    if overlap > 0.0:
+                        accum_shift += overlap
+                        for op in grp["base_ops"]:
+                            op[coord_key] += overlap
+                        for op in grp["ruby_ops"]:
+                            op[coord_key] += overlap
+                        grp["b_start"] += overlap
+                        grp["b_end"] += overlap
+                        grp["r_start"] += overlap
+                        grp["r_end"] += overlap
+                prev_r_end = grp["r_end"]
+
+        min_pos = min(
+            min(grp["b_start"], grp["r_start"]) if grp["ruby_ops"] else grp["b_start"]
+            for grp in groups
+        )
+        max_pos = max(
+            max(grp["b_end"], grp["r_end"]) if grp["ruby_ops"] else grp["b_end"]
+            for grp in groups
+        )
+        shift_origin = -min_pos if min_pos < 0.0 else 0.0
+
+        all_ops = []
+        for grp in groups:
+            for op in grp["base_ops"]:
+                if shift_origin:
+                    op[coord_key] += shift_origin
+                all_ops.append(op)
+            for op in grp["ruby_ops"]:
+                if shift_origin:
+                    op[coord_key] += shift_origin
+                all_ops.append(op)
+        return all_ops, max_pos + shift_origin
+
+    @staticmethod
+    def _apply_dialogue_wave(ops, n_lines, vertical, font_size, dialogue_wave):
+        """Apply sinusoidal wave across base chars while keeping ruby locked to its base."""
+        if dialogue_wave <= 1e-4 or not ops:
+            return
+        wave_amp = float(dialogue_wave) * font_size
+        for li in range(n_lines):
+            phase = float(np.random.uniform(0.0, 2.0 * math.pi))
+            freq = float(np.random.uniform(0.55, 1.35))
+            line_ops = [o for o in ops if o.get("line") == li]
+            base_ops = [o for o in line_ops if not o.get("is_ruby")]
+            n_base = max(1, len(base_ops))
+            group_offsets: dict[int, list[float]] = {}
+            for k, op in enumerate(base_ops):
+                t = k / float(n_base)
+                off = math.sin(2.0 * math.pi * freq * t + phase) * wave_amp
+                rg = op.get("_ruby_group")
+                jit = 0.0 if rg is not None else float(np.random.uniform(-0.35, 0.35)) * wave_amp
+                delta = off + jit
+                if vertical:
+                    op["cx"] += delta
+                else:
+                    op["cy"] += delta
+                if rg is not None:
+                    group_offsets.setdefault(rg, []).append(delta)
+            for op in line_ops:
+                if op.get("is_ruby"):
+                    rg = op.get("_ruby_group")
+                    vals = group_offsets.get(rg)
+                    delta = sum(vals) / len(vals) if vals else 0.0
+                    if vertical:
+                        op["cx"] += delta
+                    else:
+                        op["cy"] += delta
+
+    @staticmethod
     def _layout_uniform(
         parsed,
         vertical,
@@ -1544,197 +1650,240 @@ class Renderer:
         pad,
         text_align="left",
         dialogue_wave=0.0,
+        stroke_size=0,
     ):
         pitch_base = round(font_size * (1.0 + line_height))
+        ruby_gap = max(2, min(8, round(font_size * 0.08))) + (max(1, round(stroke_size * 0.45)) if stroke_size else 0)
+        inter_gap = max(RUBY_GAP, round(font_size * 0.16)) + (int(stroke_size) if stroke_size else 0)
         ops = []
 
         if vertical:
-            counts = []
-            has_ruby = []
-            for tokens in parsed:
-                n = 0
-                ruby = False
+            has_ruby = [any(tok[0] == "ruby" for tok in tokens) for tokens in parsed]
+            pitches = [
+                max(pitch_base, font_size + (ruby_size + ruby_gap if r else 0) + inter_gap)
+                for r in has_ruby
+            ]
+            # First pass: resolve per-line base & ruby positions so overhangs never collide or clip.
+            line_data = []
+            max_line_h = 0.0
+            for li, (tokens, ruby) in enumerate(zip(parsed, has_ruby)):
+                groups = []
+                y = 0.0
+                rg_id = 0
                 for tok in tokens:
                     if tok[0] == "text":
-                        n += len(_graphemes(_strip_tags(tok[1])))
+                        b_ops = []
+                        b_start = y
+                        for ch in _graphemes(_strip_tags(tok[1])):
+                            cy = y + font_size / 2
+                            b_ops.append(_char_op(ch, 0.0, cy, font, vertical, upright, cell=font_size))
+                            y += font_size
+                        if b_ops:
+                            groups.append({"base_ops": b_ops, "ruby_ops": [], "b_start": b_start, "b_end": y})
                     elif tok[0] == "ruby":
-                        n += len(_graphemes(_strip_tags(tok[1])))
-                        ruby = True
+                        base = _graphemes(_strip_tags(tok[1]))
+                        rt = _graphemes(_strip_tags(tok[2]))
+                        b_start = y
+                        block_h = len(base) * font_size
+                        total_rt_h = len(rt) * ruby_size
+                        r_start = y + (block_h - total_rt_h) / 2
+                        ry = r_start
+                        b_ops = []
+                        r_ops = []
+                        for ch in base:
+                            cy = y + font_size / 2
+                            op = _char_op(ch, 0.0, cy, font, vertical, upright, cell=font_size)
+                            op["_ruby_group"] = rg_id
+                            b_ops.append(op)
+                            y += font_size
+                        for ch in rt:
+                            r_ops.append(
+                                {
+                                    "kind": "char",
+                                    "ch": ch,
+                                    "cx": 0.0,
+                                    "cy": ry + ruby_size / 2,
+                                    "font": ruby_font,
+                                    "cell": ruby_size,
+                                    "rotate": False,
+                                    "ttb": vertical and not is_ascii(ch[0]),
+                                    "is_ruby": True,
+                                    "_ruby_group": rg_id,
+                                }
+                            )
+                            ry += ruby_size
+                        groups.append(
+                            {
+                                "base_ops": b_ops,
+                                "ruby_ops": r_ops,
+                                "b_start": b_start,
+                                "b_end": y,
+                                "r_start": r_start,
+                                "r_end": r_start + total_rt_h,
+                            }
+                        )
+                        rg_id += 1
                     elif tok[0] == "tcy":
-                        n += 1
-                counts.append(n)
-                has_ruby.append(ruby)
-            inner_h = max(counts, default=0) * font_size
-            height = max(1, inner_h + 2 * margin + 2 * pad)
-            pitches = [max(pitch_base, font_size + (ruby_size + RUBY_GAP if r else 0) + RUBY_GAP) for r in has_ruby]
+                        b_start = y
+                        cy = y + font_size / 2
+                        b_ops = [{"kind": "tcy", "text": _strip_tags(tok[1]), "cx": 0.0, "cy": cy, "cell": font_size}]
+                        y += font_size
+                        groups.append({"base_ops": b_ops, "ruby_ops": [], "b_start": b_start, "b_end": y})
+                line_ops, line_h = Renderer._resolve_ruby_layout(groups, ruby_size, vertical=True)
+                line_data.append((line_ops, ruby))
+                if line_h > max_line_h:
+                    max_line_h = line_h
+
+            height = max(1, math.ceil(max_line_h) + 2 * margin + 2 * pad)
             width = max(1, sum(pitches) + 2 * margin + 2 * pad)
 
             slot_right = width - margin - pad
             y_top = margin + pad
-            for li, (tokens, pitch, ruby) in enumerate(zip(parsed, pitches, has_ruby)):
-                op_start = len(ops)
+            for li, ((line_ops, ruby), pitch) in enumerate(zip(line_data, pitches)):
                 slot_left = slot_right - pitch
-                base_cx = slot_right - (ruby_size + RUBY_GAP if ruby else 0) - font_size / 2
+                base_cx = slot_right - (ruby_size + ruby_gap if ruby else 0) - font_size / 2
                 ruby_cx = slot_right - ruby_size / 2
-                y = y_top
-                for tok in tokens:
-                    if tok[0] == "text":
-                        for ch in _graphemes(_strip_tags(tok[1])):
-                            cy = y + font_size / 2
-                            ops.append(_char_op(ch, base_cx, cy, font, vertical, upright))
-                            y += font_size
-                    elif tok[0] == "ruby":
-                        base = _graphemes(_strip_tags(tok[1]))
-                        rt = _graphemes(_strip_tags(tok[2]))
-                        block_h = len(base) * font_size
-                        total_rt_h = len(rt) * ruby_size
-                        ry = y + (block_h - total_rt_h) / 2
-                        for ch in base:
-                            cy = y + font_size / 2
-                            ops.append(_char_op(ch, base_cx, cy, font, vertical, upright))
-                            y += font_size
-                        for ch in rt:
-                            ops.append(
-                                {
-                                    "kind": "char",
-                                    "ch": ch,
-                                    "cx": ruby_cx,
-                                    "cy": ry + ruby_size / 2,
-                                    "font": ruby_font,
-                                    "rotate": False,
-                                    "ttb": vertical and not is_ascii(ch[0]),
-                                }
-                            )
-                            ry += ruby_size
-                    elif tok[0] == "tcy":
-                        cy = y + font_size / 2
-                        ops.append({"kind": "tcy", "text": _strip_tags(tok[1]), "cx": base_cx, "cy": cy})
-                        y += font_size
-                for op in ops[op_start:]:
+                for op in line_ops:
+                    op["cx"] = ruby_cx if op.get("is_ruby") else base_cx
+                    op["cy"] += y_top
                     op["line"] = li
+                ops.extend(line_ops)
                 slot_right = slot_left
         else:
-            widths = []
-            has_ruby = []
-            for tokens in parsed:
-                w = 0
-                ruby = False
+            has_ruby = [any(tok[0] == "ruby" for tok in tokens) for tokens in parsed]
+            pitches = [
+                max(pitch_base, font_size + (ruby_size + ruby_gap if r else 0) + inter_gap)
+                for r in has_ruby
+            ]
+            line_data = []
+            max_line_w = 0.0
+            for li, (tokens, ruby) in enumerate(zip(parsed, has_ruby)):
+                groups = []
+                x = 0.0
+                rg_id = 0
                 for tok in tokens:
                     if tok[0] == "text":
-                        for ch in _graphemes(_strip_tags(tok[1])):
-                            w += _advance(font, ch, letter_spacing_px)
-                    elif tok[0] == "ruby":
-                        for ch in _graphemes(_strip_tags(tok[1])):
-                            w += _advance(font, ch, letter_spacing_px)
-                        ruby = True
-                    elif tok[0] == "tcy":
-                        for ch in _graphemes(_strip_tags(tok[1])):
-                            w += _advance(font, ch, letter_spacing_px)
-                widths.append(w)
-                has_ruby.append(ruby)
-            inner_w = max(widths, default=0)
-            width = max(1, int(inner_w) + 2 * margin + 2 * pad)
-            pitches = [max(pitch_base, font_size + (ruby_size + RUBY_GAP if r else 0) + RUBY_GAP) for r in has_ruby]
-            height = max(1, sum(pitches) + 2 * margin + 2 * pad)
-
-            x_left = margin + pad
-            slot_top = margin + pad
-            for li, (tokens, pitch, ruby) in enumerate(zip(parsed, pitches, has_ruby)):
-                op_start = len(ops)
-                base_cy = slot_top + (ruby_size + RUBY_GAP if ruby else 0) + font_size / 2
-                ruby_cy = slot_top + ruby_size / 2
-                line_w = widths[li] if li < len(widths) else 0
-                if text_align == "center":
-                    x = x_left + (inner_w - line_w) / 2.0
-                elif text_align == "right":
-                    x = x_left + (inner_w - line_w)
-                else:
-                    x = x_left
-                for tok in tokens:
-                    if tok[0] == "text":
+                        b_ops = []
+                        b_start = x
                         for ch in _graphemes(_strip_tags(tok[1])):
                             adv = _advance(font, ch, letter_spacing_px)
-                            ops.append(
+                            b_ops.append(
                                 {
                                     "kind": "char",
                                     "ch": ch,
                                     "cx": x + adv / 2,
-                                    "cy": base_cy,
+                                    "cy": 0.0,
                                     "font": font,
+                                    "cell": font_size,
                                     "rotate": False,
                                     "ttb": False,
                                 }
                             )
                             x += adv
+                        if b_ops:
+                            groups.append({"base_ops": b_ops, "ruby_ops": [], "b_start": b_start, "b_end": x})
                     elif tok[0] == "ruby":
                         base = _graphemes(_strip_tags(tok[1]))
                         rt = _graphemes(_strip_tags(tok[2]))
-                        block_w = sum(_advance(font, ch, letter_spacing_px) for ch in base)
-                        total_rt_w = sum(_advance(ruby_font, ch, 0) for ch in rt)
-                        rx = x + (block_w - total_rt_w) / 2
-                        for ch in base:
-                            adv = _advance(font, ch, letter_spacing_px)
-                            ops.append(
+                        b_start = x
+                        base_advs = [_advance(font, ch, letter_spacing_px) for ch in base]
+                        block_w = sum(base_advs)
+                        visual_w = block_w - (letter_spacing_px if base else 0)
+                        rt_advs = [_advance(ruby_font, ch, 0) for ch in rt]
+                        total_rt_w = sum(rt_advs)
+                        r_start = x + (visual_w - total_rt_w) / 2
+                        rx = r_start
+                        b_ops = []
+                        r_ops = []
+                        for ch, adv in zip(base, base_advs):
+                            b_ops.append(
                                 {
                                     "kind": "char",
                                     "ch": ch,
                                     "cx": x + adv / 2,
-                                    "cy": base_cy,
+                                    "cy": 0.0,
                                     "font": font,
+                                    "cell": font_size,
                                     "rotate": False,
                                     "ttb": False,
+                                    "_ruby_group": rg_id,
                                 }
                             )
                             x += adv
-                        for ch in rt:
-                            adv = _advance(ruby_font, ch, 0)
-                            ops.append(
+                        for ch, adv in zip(rt, rt_advs):
+                            r_ops.append(
                                 {
                                     "kind": "char",
                                     "ch": ch,
                                     "cx": rx + adv / 2,
-                                    "cy": ruby_cy,
+                                    "cy": 0.0,
                                     "font": ruby_font,
+                                    "cell": ruby_size,
                                     "rotate": False,
                                     "ttb": False,
+                                    "is_ruby": True,
+                                    "_ruby_group": rg_id,
                                 }
                             )
                             rx += adv
+                        groups.append(
+                            {
+                                "base_ops": b_ops,
+                                "ruby_ops": r_ops,
+                                "b_start": b_start,
+                                "b_end": x,
+                                "r_start": r_start,
+                                "r_end": r_start + total_rt_w,
+                            }
+                        )
+                        rg_id += 1
                     elif tok[0] == "tcy":
+                        b_ops = []
+                        b_start = x
                         for ch in _graphemes(_strip_tags(tok[1])):
                             adv = _advance(font, ch, letter_spacing_px)
-                            ops.append(
+                            b_ops.append(
                                 {
                                     "kind": "char",
                                     "ch": ch,
                                     "cx": x + adv / 2,
-                                    "cy": base_cy,
+                                    "cy": 0.0,
                                     "font": font,
+                                    "cell": font_size,
                                     "rotate": False,
                                     "ttb": False,
                                 }
                             )
                             x += adv
-                for op in ops[op_start:]:
+                        if b_ops:
+                            groups.append({"base_ops": b_ops, "ruby_ops": [], "b_start": b_start, "b_end": x})
+                line_ops, line_w = Renderer._resolve_ruby_layout(groups, ruby_size, vertical=False)
+                line_data.append((line_ops, ruby, line_w))
+                if line_w > max_line_w:
+                    max_line_w = line_w
+
+            width = max(1, math.ceil(max_line_w) + 2 * margin + 2 * pad)
+            height = max(1, sum(pitches) + 2 * margin + 2 * pad)
+
+            x_left = margin + pad
+            slot_top = margin + pad
+            for li, ((line_ops, ruby, line_w), pitch) in enumerate(zip(line_data, pitches)):
+                base_cy = slot_top + (ruby_size + ruby_gap if ruby else 0) + font_size / 2
+                ruby_cy = slot_top + ruby_size / 2
+                if text_align == "center":
+                    x_off = x_left + (max_line_w - line_w) / 2.0
+                elif text_align == "right":
+                    x_off = x_left + (max_line_w - line_w)
+                else:
+                    x_off = x_left
+                for op in line_ops:
+                    op["cx"] += x_off
+                    op["cy"] = ruby_cy if op.get("is_ruby") else base_cy
                     op["line"] = li
+                ops.extend(line_ops)
                 slot_top += pitch
 
-        if dialogue_wave > 1e-4 and ops:
-            wave_amp = float(dialogue_wave) * font_size
-            for li in range(len(parsed)):
-                phase = float(np.random.uniform(0.0, 2.0 * math.pi))
-                freq = float(np.random.uniform(0.55, 1.35))
-                line_ops = [o for o in ops if o.get("line") == li]
-                n_lo = max(1, len(line_ops))
-                for k, op in enumerate(line_ops):
-                    t = k / float(n_lo)
-                    off = math.sin(2.0 * math.pi * freq * t + phase) * wave_amp
-                    jit = float(np.random.uniform(-0.35, 0.35)) * wave_amp
-                    if vertical:
-                        op["cx"] += off + jit
-                    else:
-                        op["cy"] += off + jit
-
+        Renderer._apply_dialogue_wave(ops, len(parsed), vertical, font_size, dialogue_wave)
         return width, height, ops
 
     @staticmethod
@@ -1759,6 +1908,7 @@ class Renderer:
         small_kana=True,
         taper_end_prob=0.0,
         dialogue_wave=0.0,
+        stroke_size=0,
     ):
         n_lines = len(parsed)
         line_scales = [float(np.random.uniform(line_scale_min, line_scale_max)) for _ in range(n_lines)]
@@ -1873,87 +2023,117 @@ class Renderer:
 
         ops = []
         if vertical:
-            width = max(1, sum(pitches) + 2 * margin + 2 * pad_irr)
-            height = max(1, math.ceil(inner) + 2 * margin + 2 * pad_irr)
-            slot_right = width - margin - pad_irr
-            y_top = margin + pad_irr
-            for li, (pitch, fs, ruby_size, start) in enumerate(zip(pitches, line_fs, ruby_sizes, starts)):
-                op_start = len(ops)
+            line_data = []
+            resolved_lengths = []
+            for li, (fs, ruby_size) in enumerate(zip(line_fs, ruby_sizes)):
                 has_ruby = any(tok[0] == "ruby" for tok in parsed[li])
-                slot_left = slot_right - pitch
-                base_cx = slot_right - (ruby_size + RUBY_GAP if has_ruby else 0) - fs / 2
-                ruby_cx = slot_right - ruby_size / 2
                 base_font = scaled_font(fs)
                 rt_font = scaled_font(ruby_size)
-                y = y_top + start
+                groups = []
+                y = 0.0
+                rg_id = 0
                 for seg in segments_per_line[li]:
                     if seg[0] == "chars":
+                        b_ops = []
+                        b_start = y
                         for ch, font, cell, adv, angle, cross in seg[1]:
                             cy = y + adv / 2
-                            ops.append(_char_op_ex(ch, base_cx + cross, cy, font, cell, angle, vertical, upright))
+                            b_ops.append(_char_op_ex(ch, cross, cy, font, cell, angle, vertical, upright))
                             y += adv
+                        if b_ops:
+                            groups.append({"base_ops": b_ops, "ruby_ops": [], "b_start": b_start, "b_end": y})
                     elif seg[0] == "ruby":
                         _, base, rt, base_advs, seg_len, rt_len = seg
-                        ry = y + (seg_len - rt_len) / 2
+                        b_start = y
+                        r_start = y + (seg_len - rt_len) / 2
+                        ry = r_start
+                        b_ops = []
+                        r_ops = []
                         for ch, adv in zip(base, base_advs):
                             cy = y + adv / 2
-                            ops.append(_char_op_ex(ch, base_cx, cy, base_font, fs, 0.0, vertical, upright))
+                            op = _char_op_ex(ch, 0.0, cy, base_font, fs, 0.0, vertical, upright)
+                            op["_ruby_group"] = rg_id
+                            b_ops.append(op)
                             y += adv
                         for ch in rt:
-                            ops.append(
+                            r_ops.append(
                                 {
                                     "kind": "char",
                                     "ch": ch,
-                                    "cx": ruby_cx,
+                                    "cx": 0.0,
                                     "cy": ry + ruby_size / 2,
                                     "font": rt_font,
                                     "cell": ruby_size,
                                     "angle": 0.0,
                                     "rotate": False,
                                     "ttb": vertical and not is_ascii(ch[0]),
+                                    "is_ruby": True,
+                                    "_ruby_group": rg_id,
                                 }
                             )
                             ry += ruby_size
-                    elif seg[0] == "tcy":
-                        _, text, adv, angle, cross = seg
-                        cy = y + adv / 2
-                        ops.append(
+                        groups.append(
                             {
-                                "kind": "tcy",
-                                "text": text,
-                                "cx": base_cx + cross,
-                                "cy": cy,
-                                "cell": fs,
-                                "angle": angle,
+                                "base_ops": b_ops,
+                                "ruby_ops": r_ops,
+                                "b_start": b_start,
+                                "b_end": y,
+                                "r_start": r_start,
+                                "r_end": r_start + rt_len,
                             }
                         )
+                        rg_id += 1
+                    elif seg[0] == "tcy":
+                        _, text, adv, angle, cross = seg
+                        b_start = y
+                        cy = y + adv / 2
+                        b_ops = [{"kind": "tcy", "text": text, "cx": cross, "cy": cy, "cell": fs, "angle": angle}]
                         y += adv
-                for op in ops[op_start:]:
+                        groups.append({"base_ops": b_ops, "ruby_ops": [], "b_start": b_start, "b_end": y})
+                line_ops, line_len = Renderer._resolve_ruby_layout(groups, ruby_size, vertical=True)
+                line_data.append((line_ops, has_ruby))
+                resolved_lengths.append(line_len)
+
+            inner = max((s + ln for s, ln in zip(starts, resolved_lengths)), default=0)
+            width = max(1, sum(pitches) + 2 * margin + 2 * pad_irr)
+            height = max(1, math.ceil(inner) + 2 * margin + 2 * pad_irr)
+            slot_right = width - margin - pad_irr
+            y_top = margin + pad_irr
+            for li, ((line_ops, has_ruby), pitch, fs, ruby_size, start) in enumerate(
+                zip(line_data, pitches, line_fs, ruby_sizes, starts)
+            ):
+                slot_left = slot_right - pitch
+                ruby_gap = max(2, min(8, round(fs * 0.08))) + (max(1, round(stroke_size * 0.45)) if stroke_size else 0)
+                base_cx = slot_right - (ruby_size + ruby_gap if has_ruby else 0) - fs / 2
+                ruby_cx = slot_right - ruby_size / 2
+                for op in line_ops:
+                    op["cx"] = ruby_cx if op.get("is_ruby") else base_cx + op["cx"]
+                    op["cy"] += y_top + start
                     op["line"] = li
+                ops.extend(line_ops)
                 slot_right = slot_left
         else:
-            width = max(1, math.ceil(inner) + 2 * margin + 2 * pad_irr)
-            height = max(1, sum(pitches) + 2 * margin + 2 * pad_irr)
-            x_left = margin + pad_irr
-            slot_top = margin + pad_irr
-            for li, (pitch, fs, ruby_size, start) in enumerate(zip(pitches, line_fs, ruby_sizes, starts)):
-                op_start = len(ops)
+            line_data = []
+            resolved_lengths = []
+            for li, (fs, ruby_size) in enumerate(zip(line_fs, ruby_sizes)):
                 has_ruby = any(tok[0] == "ruby" for tok in parsed[li])
-                base_cy = slot_top + (ruby_size + RUBY_GAP if has_ruby else 0) + fs / 2
-                ruby_cy = slot_top + ruby_size / 2
                 base_font = scaled_font(fs)
                 rt_font = scaled_font(ruby_size)
                 sp = round(spacing_em * fs)
-                x = x_left + start
+                groups = []
+                x = 0.0
+                rg_id = 0
                 for seg in segments_per_line[li]:
                     if seg[0] == "chars":
+                        b_ops = []
+                        b_start = x
                         for ch, font, cell, adv, angle, cross in seg[1]:
-                            ops.append(
+                            b_ops.append(
                                 {
                                     "kind": "char",
                                     "ch": ch,
                                     "cx": x + adv / 2,
-                                    "cy": base_cy + cross,
+                                    "cy": cross,
                                     "font": font,
                                     "cell": cell,
                                     "angle": angle,
@@ -1962,50 +2142,73 @@ class Renderer:
                                 }
                             )
                             x += adv
+                        if b_ops:
+                            groups.append({"base_ops": b_ops, "ruby_ops": [], "b_start": b_start, "b_end": x})
                     elif seg[0] == "ruby":
                         _, base, rt, base_advs, seg_len, rt_len = seg
-                        rx = x + (seg_len - rt_len) / 2
+                        b_start = x
+                        visual_w = seg_len - (sp if base else 0)
+                        r_start = x + (visual_w - rt_len) / 2
+                        rx = r_start
+                        b_ops = []
+                        r_ops = []
                         for ch, adv in zip(base, base_advs):
-                            ops.append(
+                            b_ops.append(
                                 {
                                     "kind": "char",
                                     "ch": ch,
                                     "cx": x + adv / 2,
-                                    "cy": base_cy,
+                                    "cy": 0.0,
                                     "font": base_font,
                                     "cell": fs,
                                     "angle": 0.0,
                                     "rotate": False,
                                     "ttb": False,
+                                    "_ruby_group": rg_id,
                                 }
                             )
                             x += adv
                         for ch in rt:
                             adv = _advance(rt_font, ch, 0)
-                            ops.append(
+                            r_ops.append(
                                 {
                                     "kind": "char",
                                     "ch": ch,
                                     "cx": rx + adv / 2,
-                                    "cy": ruby_cy,
+                                    "cy": 0.0,
                                     "font": rt_font,
                                     "cell": ruby_size,
                                     "angle": 0.0,
                                     "rotate": False,
                                     "ttb": False,
+                                    "is_ruby": True,
+                                    "_ruby_group": rg_id,
                                 }
                             )
                             rx += adv
+                        groups.append(
+                            {
+                                "base_ops": b_ops,
+                                "ruby_ops": r_ops,
+                                "b_start": b_start,
+                                "b_end": x,
+                                "r_start": r_start,
+                                "r_end": r_start + rt_len,
+                            }
+                        )
+                        rg_id += 1
                     elif seg[0] == "tcy":
                         _, text, _adv, angle, cross = seg
+                        b_ops = []
+                        b_start = x
                         for ch in text:
                             adv = _advance(base_font, ch, 0)
-                            ops.append(
+                            b_ops.append(
                                 {
                                     "kind": "char",
                                     "ch": ch,
                                     "cx": x + adv / 2,
-                                    "cy": base_cy + cross,
+                                    "cy": cross,
                                     "font": base_font,
                                     "cell": fs,
                                     "angle": angle,
@@ -2015,26 +2218,31 @@ class Renderer:
                             )
                             x += adv
                         x += sp
-                for op in ops[op_start:]:
+                        if b_ops:
+                            groups.append({"base_ops": b_ops, "ruby_ops": [], "b_start": b_start, "b_end": x})
+                line_ops, line_len = Renderer._resolve_ruby_layout(groups, ruby_size, vertical=False)
+                line_data.append((line_ops, has_ruby))
+                resolved_lengths.append(line_len)
+
+            inner = max((s + ln for s, ln in zip(starts, resolved_lengths)), default=0)
+            width = max(1, math.ceil(inner) + 2 * margin + 2 * pad_irr)
+            height = max(1, sum(pitches) + 2 * margin + 2 * pad_irr)
+            x_left = margin + pad_irr
+            slot_top = margin + pad_irr
+            for li, ((line_ops, has_ruby), pitch, fs, ruby_size, start) in enumerate(
+                zip(line_data, pitches, line_fs, ruby_sizes, starts)
+            ):
+                ruby_gap = max(2, min(8, round(fs * 0.08))) + (max(1, round(stroke_size * 0.45)) if stroke_size else 0)
+                base_cy = slot_top + (ruby_size + ruby_gap if has_ruby else 0) + fs / 2
+                ruby_cy = slot_top + ruby_size / 2
+                for op in line_ops:
+                    op["cx"] += x_left + start
+                    op["cy"] = ruby_cy if op.get("is_ruby") else base_cy + op["cy"]
                     op["line"] = li
+                ops.extend(line_ops)
                 slot_top += pitch
 
-        if dialogue_wave > 1e-4 and ops:
-            wave_amp = float(dialogue_wave) * font_size
-            for li in range(len(parsed)):
-                phase = float(np.random.uniform(0.0, 2.0 * math.pi))
-                freq = float(np.random.uniform(0.55, 1.35))
-                line_ops = [o for o in ops if o.get("line") == li]
-                n_lo = max(1, len(line_ops))
-                for k, op in enumerate(line_ops):
-                    t = k / float(n_lo)
-                    off = math.sin(2.0 * math.pi * freq * t + phase) * wave_amp
-                    jit = float(np.random.uniform(-0.35, 0.35)) * wave_amp
-                    if vertical:
-                        op["cx"] += off + jit
-                    else:
-                        op["cy"] += off + jit
-
+        Renderer._apply_dialogue_wave(ops, len(parsed), vertical, font_size, dialogue_wave)
         return width, height, ops
 
     @staticmethod
@@ -2367,8 +2575,13 @@ class Renderer:
             else:
                 ttb_flag = bool(op.get("ttb"))
                 ch = op["ch"]
-                if stroke_width:
-                    st_entry = _get_glyph_mask(op["font"], ch, stroke_width=stroke_width, ttb=ttb_flag, lang=ttb_lang)
+                op_sw = (
+                    max(1, min(int(stroke_width), round(float(op.get("cell") or font_size * RUBY_SCALE) * 0.12)))
+                    if stroke_width and op.get("is_ruby")
+                    else stroke_width
+                )
+                if op_sw:
+                    st_entry = _get_glyph_mask(op["font"], ch, stroke_width=op_sw, ttb=ttb_flag, lang=ttb_lang)
                     fi_entry = _get_glyph_mask(op["font"], ch, stroke_width=0, ttb=ttb_flag, lang=ttb_lang)
                     if st_entry is not None and fi_entry is not None:
                         cx_i, cy_i = round(op["cx"]), round(op["cy"])
@@ -2389,8 +2602,8 @@ class Renderer:
                 kw = {"font": op["font"], "fill": op_fill, "anchor": "mm"}
                 if ttb_flag:
                     kw.update(direction="ttb", language=ttb_lang)
-                if stroke_width:
-                    kw.update(stroke_width=stroke_width, stroke_fill=op_edge)
+                if op_sw:
+                    kw.update(stroke_width=op_sw, stroke_fill=op_edge)
                 _safe_draw_text(draw, (op["cx"], op["cy"]), ch, **kw)
 
     @staticmethod

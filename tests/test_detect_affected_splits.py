@@ -17,6 +17,12 @@ def test_korean_edgecases_only():
     assert "korean_edgecases" in reasons
 
 
+def test_japanese_furigana_only():
+    splits, reasons = detect_affected_splits(["manga_ocr_dev/synthetic_data_generator/furigana.py"])
+    assert splits == ["japanese_furigana"]
+    assert "japanese_furigana" in reasons
+
+
 def test_japanese_edgecases_extra_only():
     splits, _ = detect_affected_splits(["manga_ocr_dev/synthetic_data_generator/edgecases_extra.py"])
     assert splits == ["japanese_edgecases"]
@@ -69,7 +75,11 @@ def test_non_affecting_files_return_empty():
 def test_parse_override_and_matrix():
     assert parse_override("auto") == []
     assert tuple(parse_override("all")) == ALL_SPLITS
-    assert parse_override("korean_edgecases, japanese") == ["korean_edgecases", "japanese"]
+    assert parse_override("korean_edgecases, japanese_furigana, japanese") == [
+        "korean_edgecases",
+        "japanese_furigana",
+        "japanese",
+    ]
     with pytest.raises(ValueError, match="Unknown split"):
         parse_override("nonexistent")
 

@@ -15,8 +15,8 @@ font auditing, and an optional real handwritten-kana bank.
 ```
 manga_ocr_dev/
   synthetic_data_generator/   # renderer.py (Pillow+OpenCV), edgecases.py, edgecases_extra.py,
-                              # edgecases_ko.py, generator.py, run_generate.py, sfx_text.py,
-                              # lang.py, utils.py, ...
+                              # edgecases_ko.py, furigana.py, generator.py, run_generate.py,
+                              # sfx_text.py, lang.py, utils.py, ...
   data/                       # corpus cleaning/packaging + background crops
   real_kana/                  # optional real handwritten-kana bank pipeline
 tests/                        # pytest suite
@@ -50,7 +50,7 @@ python -m manga_ocr_dev.synthetic_data_generator.run_generate --help
 
 ## Invariants - do not break these
 
-- **Ground truth == drawn glyphs.** Capture GT *before* furigana markup is added.
+- **Ground truth == drawn glyphs.** Standard splits capture GT *before* furigana markup is added; the dedicated `japanese_furigana` split preserves `<ruby>base<rt>reading</rt></ruby>` markup matching every rendered furigana annotation.
   Only font-rendered glyphs (including `♡♥★` when they are in the string) are labeled;
   decor (bouten, speedlines, bursts, shadows, spiky borders, gutters, back-page bands)
   never is. Hard negatives emit `""`.
@@ -73,7 +73,8 @@ python -m manga_ocr_dev.synthetic_data_generator.run_generate --help
 ## Dataset split regeneration
 
 - The Hugging Face dataset is `JustANormalTinkerer/hayai-synth-multilingual` (splits:
-  `japanese`, `chinese`, `korean`, `english`, `japanese_edgecases`, `korean_edgecases`).
+  `japanese`, `chinese`, `korean`, `english`, `japanese_edgecases`, `japanese_furigana`,
+  `korean_edgecases`).
 - `.github/workflows/regenerate-hf-splits.yml` is **manual only** (`workflow_dispatch`,
   no `push` trigger) and runs **directly on GitHub Actions — do not use Modal** for CI
   regeneration. It detects affected splits with `tools/detect_affected_splits.py` and

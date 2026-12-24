@@ -19,6 +19,9 @@ python tools/run_ci_split.py --split japanese_edgecases --language ja --edgecase
 # Korean manhwa/webtoon edge cases
 python tools/run_ci_split.py --split korean_edgecases --language ko --edgecase-mode ko_all --n-images 50000
 
+# Japanese furigana (<ruby>base<rt>reading</rt></ruby> labels)
+python tools/run_ci_split.py --split japanese_furigana --language ja --edgecase-mode furigana_all --n-images 50000
+
 # Targeted Korean mode
 python tools/run_ci_split.py --split korean_edgecases --language ko --edgecase-mode ko_color_wash --n-images 10000
 ```
@@ -57,6 +60,20 @@ Dispatch `.github/workflows/regenerate-hf-splits.yml` from the Actions tab with 
 | `backpage_bleed` | — | Thin-paper pages with abstract blurred non-glyph back-page ink bleed-through |
 | `hard_negative` | `hard_negatives`, `negatives` | Non-text crops (`transcription == ""`): `barcode`, `qr_code`, `empty_bubble`, `screentone_hair`, `dotted_leader_grid`, `panel_gutter_noise`, `burst_blank` |
 | `anthology` | `anthology_<type>` | Crop layouts for `cover`, `toc`, `ad`, `chapter_title`, `character_guide`, `afterword`, `colophon`, `preview` |
+
+## Japanese furigana split (`japanese_furigana`)
+
+Implemented in `manga_ocr_dev/synthetic_data_generator/furigana.py`. Uses `fugashi` + `unidic-lite` (with a `pykakasi` fallback and Aozora Bunko ruby parsing) to annotate full Japanese sentences before wrapping onto bubble lines. Ground truth preserves `<ruby>base<rt>reading</rt></ruby>` tags matching every rendered furigana annotation, while okurigana remains outside the tags and adjacent compound noun kanji spans are merged.
+
+| Mode | Aliases | What it generates |
+|---|---|---|
+| `all` | `furigana`, `furigana_all`, `ja_furigana`, `japanese_furigana` | Weighted mix of the four modes below (`55/20/15/10`) |
+| `furigana_bubble_v` | `bubble_v` | Vertical speech bubbles (`round`, `thought`, `whisper`) with furigana |
+| `furigana_bubble_h` | `bubble_h` | Horizontal speech bubbles with furigana |
+| `furigana_clean` | `clean` | Clean narration and novel blocks with furigana |
+| `furigana_flat` | `flat` | Unbubbled dialogue over manga backgrounds with scaled white ruby outlines |
+
+Requires the optional `furigana` extra: `pip install -e ".[furigana]"`.
 
 ## Korean edge-case modes (`korean_edgecases`)
 

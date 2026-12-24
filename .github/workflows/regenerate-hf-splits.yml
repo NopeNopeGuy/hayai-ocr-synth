@@ -98,7 +98,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libraqm-dev git-lfs
           git lfs install
           python -m pip install --upgrade pip
-          pip install -e . "datasets>2.7.0" huggingface_hub pyarrow fire fonttools budoux scipy opencv-python-headless tqdm pillow pandas
+          pip install -e ".[furigana]" "datasets>2.7.0" huggingface_hub pyarrow fire fonttools budoux scipy opencv-python-headless tqdm pillow pandas
 
       - name: Cache fonts for ${{ matrix.language }}
         if: inputs.dry_run != true

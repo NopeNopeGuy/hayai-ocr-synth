@@ -33,6 +33,7 @@ manga_ocr_dev/
     edgecases.py               # voicing marks, warps, bubbles, scan artifacts, builders, HF pipeline
     edgecases_extra.py         # bouten, split bubbles, ink weight, webtoon, hard negatives, anthology crops
     edgecases_ko.py            # Korean webtoon edge-case split (vertical SFX, color washes, tilted SFX)
+    furigana.py                # Japanese furigana annotation and <ruby> split (japanese_furigana)
     generator.py               # multilingual SyntheticDataGenerator
     run_generate.py            # multiprocess batch driver (fire CLI)
     sfx_text.py                # procedural SFX composer (ja/ko/zh/en)
@@ -51,6 +52,7 @@ tests/
   test_hard_edgecases.py       # warps, bubble shapes, scan artifacts, builders (34 tests)
   test_edgecases_extra.py      # bouten mask, hard negatives, anthology, extra stress (18 tests)
   test_edgecases_ko.py         # Korean edge-case modes, color washes, vertical SFX, parquet output (14 tests)
+  test_furigana.py             # furigana readings, ruby geometry, parquet output
   test_detect_affected_splits.py # dataset split change detection (9 tests)
   test_multilingual.py         # lang + per-lang generation
   test_real_kana.py            # real-kana pipeline + renderer hook
@@ -60,7 +62,7 @@ AGENTS.md                      # guidance for coding agents
 
 ## Key invariants
 
-- **Ground truth matches drawn glyphs.** Ground truth is captured before furigana markup is added. Only font-rendered glyphs (including `♡♥★` when in the string) are labeled; decor (bouten, speedlines, bursts, shadows, spiky borders, gutters, back-page bands) is unlabeled. Hard negatives emit `""`.
+- **Ground truth matches drawn glyphs.** Standard splits capture ground truth before furigana markup is added; the dedicated `japanese_furigana` split preserves `<ruby>base<rt>reading</rt></ruby>` tags matching every rendered annotation. Only font-rendered glyphs (including `♡♥★` when in the string) are labeled; decor (bouten, speedlines, bursts, shadows, spiky borders, gutters, back-page bands) is unlabeled. Hard negatives emit `""`.
 - **Full labels.** Samples that cannot be rendered completely are filtered or retried, raising `MissingGlyphError` for unsupported glyphs.
 - **Three glyph-coverage checks.** `fonts.csv` bitmap (`FontMap`), live `fontTools` cmap, and FreeType raster check (`find_bad_glyphs` / `is_drawable`).
 - **Corpus and procedural text.** Text is sourced from corpora or procedural samplers (numbers, dates, volume codes, and SFX patterns).

@@ -22,8 +22,8 @@ Pure Pillow + OpenCV + NumPy rendering engine — zero browser, zero temp files,
 
 ## Layout modes
 
-1. **Uniform** (`_layout_uniform`) — regular grid supporting `<ruby>漢字<rt>かんじ</rt></ruby>` (`RUBY_SCALE=0.45`, `RUBY_GAP=6`), `tate-chu-yoko` (`<span style="text-combine-upright: all">12</span>`), `text_align`, and optional `dialogue_wave`.
-2. **Irregular** (`_layout_irregular`) — hand-lettered crops with per-line font size (`LINE_SCALE_RANGE=(0.6, 1.55)`), staggered starts (`LINE_SHIFT_EM=1.5`), per-char scale jitter (`CHAR_SCALE_RANGE=(0.65, 1.6)`), baseline wobble (`WOBBLE_EM=0.09`), tilt (`ROTATE_DEG=7.0`), shrunken `SMALL_KANA`, optional `taper_end_prob` (shrinking trailing kana/vowels/exclamations), and optional `dialogue_wave`.
+1. **Uniform** (`_layout_uniform`) — regular grid supporting `<ruby>漢字<rt>かんじ</rt></ruby>` (`RUBY_SCALE=0.45`, proportional ruby gap, collision resolution between adjacent overhanging ruby spans via `_resolve_ruby_layout`, canvas expansion to prevent edge clipping, scaled stroke on ruby ops, and wave-locked ruby offsets), `tate-chu-yoko` (`<span style="text-combine-upright: all">12</span>`), `text_align`, and optional `dialogue_wave`.
+2. **Irregular** (`_layout_irregular`) — hand-lettered crops with per-line font size (`LINE_SCALE_RANGE=(0.6, 1.55)`), staggered starts (`LINE_SHIFT_EM=1.5`), per-char scale jitter (`CHAR_SCALE_RANGE=(0.65, 1.6)`), baseline wobble (`WOBBLE_EM=0.09`), tilt (`ROTATE_DEG=7.0`), shrunken `SMALL_KANA`, optional `taper_end_prob` (shrinking trailing kana/vowels/exclamations), collision-free ruby via `_resolve_ruby_layout`, and optional `dialogue_wave`.
 3. **SFX** (`_layout_sfx`) — 9 curve baselines, per-glyph scale/tilt/aspect/perspective (`_draw_perspective_char`), thick strokes, double outlines, radial/parallel speedlines, and burst balloons.
 
 Reading order: `vertical-rl` places the first line in the rightmost column; horizontal places the first line at the top.

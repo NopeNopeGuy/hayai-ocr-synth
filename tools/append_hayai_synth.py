@@ -63,6 +63,7 @@ DEFAULT_NOVEL_DATASET = "OmniAICreator/Japanese-Novels-23M"
 SPLITS = (
     "japanese",
     "japanese_edgecases",
+    "japanese_furigana",
     "sfx",
     "handwritten",
     "chinese",
@@ -87,6 +88,7 @@ PRESETS = (
 AUTO_PRESET = {
     "japanese": "dialogue",
     "japanese_edgecases": "mixed",
+    "japanese_furigana": "dialogue",
     "sfx": "sfx",
     "handwritten": "handwritten",
     "chinese": "dialogue",
