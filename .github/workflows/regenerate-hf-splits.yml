@@ -75,7 +75,7 @@ jobs:
     name: Regenerate ${{ matrix.split }}
     needs: detect
     if: needs.detect.outputs.has_splits == 'true'
-    runs-on: ubuntu-latest
+    runs-on: warp-ubuntu-latest-x64-4x
     timeout-minutes: 360
     strategy:
       fail-fast: false
