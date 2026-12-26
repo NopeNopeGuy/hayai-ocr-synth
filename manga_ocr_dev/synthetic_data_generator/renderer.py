@@ -1240,6 +1240,7 @@ class Renderer:
         parsed = [_parse_line(line) for line in lines]
         if not skip_tofu:
             _assert_no_tofu(parsed, font_path)
+        dakuten_placement = str(params.get("dakuten_placement", "auto")).strip().lower()
         if any(ch in VOICING_MARKS for ln in lines for ch in ln) and any(
             is_attached_voicing_cluster(cl)
             for tokens in parsed
@@ -1248,7 +1249,10 @@ class Renderer:
             if isinstance(part, str)
             for cl in _graphemes(_strip_tags(part))
         ):
-            pad += max(10, math.ceil(font_size * 0.48))
+            if dakuten_placement in ("loose", "semi_invalid", "misplaced", "invalid", "extreme"):
+                pad += max(12, math.ceil(font_size * 0.56))
+            else:
+                pad += max(10, math.ceil(font_size * 0.48))
 
         if sfx:
             width, height, ops = self._layout_sfx(
@@ -1342,6 +1346,7 @@ class Renderer:
             if op.get("kind") == "char" and is_attached_voicing_cluster(op.get("ch", "")):
                 op["_voicing_seed"] = int(np.random.randint(0, 2**31 - 1))
                 op["_dakuten_style"] = dakuten_style
+                op["_dakuten_placement"] = dakuten_placement
         kana_bank = self._attach_real_kana(ops, params, sfx=sfx, irregular=irregular)
         faint_k = float(params.get("faint_alpha", 0.65)) if bool(params.get("faint", False)) else 1.0
         if shadow_size > 0:
@@ -2547,6 +2552,7 @@ class Renderer:
                     pcoef=op.get("pcoef"),
                     voicing_seed=op.get("_voicing_seed"),
                     dakuten_style=op.get("_dakuten_style", "auto"),
+                    dakuten_placement=op.get("_dakuten_placement", "auto"),
                 )
                 continue
             if kana_bank is not None and op.get("kana"):

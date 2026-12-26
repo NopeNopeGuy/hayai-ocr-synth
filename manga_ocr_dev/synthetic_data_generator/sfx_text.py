@@ -311,6 +311,21 @@ class SFXComposer:
         marks = [t for t in self.mark_tails if all(c in vocab for c in t)]
         if elong and np.random.rand() < 0.3 and s[-1] not in "ーッっ":
             s += str(np.random.choice(elong))
+        # Non-standard voicing mark on Japanese SFX (e.g. ン゛, ッ゛, ー゛, ア゛, ナ゛)
+        if np.random.rand() < 0.26:
+            d_mark = next((m for m in ("゛", "\u3099", "ﾞ") if m in vocab), None)
+            if d_mark is not None:
+                from manga_ocr_dev.synthetic_data_generator.edgecases import inject_nonstd_dakuten
+
+                s = inject_nonstd_dakuten(
+                    s,
+                    np.random.default_rng(int(np.random.randint(0, 2**31 - 1))),
+                    dakuten_char=d_mark,
+                    prob=1.0,
+                    max_marks=2 if np.random.rand() < 0.25 else 1,
+                    allow_consonant=True,
+                    allow_handakuten_prob=0.0,
+                )
         if marks and np.random.rand() < 0.3:
             s += str(np.random.choice(marks))
         return s

@@ -29,6 +29,7 @@ ALL_SPLITS: tuple[str, ...] = (
     "korean",
     "english",
     "japanese_edgecases",
+    "japanese_dakuten",
     "japanese_furigana",
     "korean_edgecases",
     "realistic",
@@ -82,6 +83,16 @@ SPLIT_CONFIGS: dict[str, dict] = {
         "rows_per_shard": 20_000,
         "crop_preset": "mixed",
         "edgecase_mode": "all",
+        "fonts_fetch_mode": "selected_lang_only",
+        "real_kana": "auto",
+    },
+    "japanese_dakuten": {
+        "split": "japanese_dakuten",
+        "language": "ja",
+        "n_images": 50_000,
+        "rows_per_shard": 20_000,
+        "crop_preset": "mixed",
+        "edgecase_mode": "dakuten",
         "fonts_fetch_mode": "selected_lang_only",
         "real_kana": "auto",
     },
@@ -229,11 +240,19 @@ def detect_affected_splits(
             _add(("japanese_edgecases",), path)
         elif path == "manga_ocr_dev/synthetic_data_generator/edgecases.py":
             if edgecases_diff and _is_ja_only_edgecases_diff(edgecases_diff):
-                _add(("japanese_edgecases",), path)
+                hunk_contexts = re.findall(
+                    r"^@@ .*? @@(?:\s+def\s+([A-Za-z_][A-Za-z0-9_]*))?",
+                    edgecases_diff,
+                    flags=re.MULTILINE,
+                )
+                if any(ctx in ("build_dakuten_sample", "run_edgecase_pipeline", "_generate_one") for ctx in hunk_contexts):
+                    _add(("japanese_edgecases", "japanese_dakuten"), path)
+                else:
+                    _add(("japanese_edgecases",), path)
             else:
                 _add(ALL_SPLITS, path)
         elif path.startswith("manga_ocr_dev/real_kana/"):
-            _add(("japanese", "japanese_edgecases", "realistic"), path)
+            _add(("japanese", "japanese_edgecases", "japanese_dakuten", "realistic"), path)
         elif path in (
             "manga_ocr_dev/synthetic_data_generator/renderer.py",
             "manga_ocr_dev/synthetic_data_generator/utils.py",

@@ -368,3 +368,28 @@ def test_realistic_pipeline_attaches_real_kana_bank(tmp_path: Path, monkeypatch)
     assert res["total_rows"] == 12
     rows = pq.read_table(out_dir / "data" / "realistic-append-rktest-00000.parquet").to_pylist()
     assert any("_realkana" in r["source"] for r in rows)
+
+
+@pytest.mark.skipif(not HAS_FONT, reason="NotoSansCJK not installed")
+def test_realistic_ja_builders_emit_nonstd_dakuten_and_placement():
+    from manga_ocr_dev.synthetic_data_generator.edgecases import VOICING_MARKS
+
+    rng = np.random.default_rng(321)
+    seen_dakuten = {"printed": False, "hand": False, "sfx": False}
+    seen_placements: set[str] = set()
+    for _ in range(40):
+        lines_p, params_p = build_ja_printed_tight_sample(rng, JA_BLOCKS, FONT_CJK, is_drawable)
+        seen_dakuten["printed"] |= any(ch in VOICING_MARKS for ch in "".join(lines_p))
+        seen_placements.add(params_p.get("dakuten_placement"))
+
+        lines_h, params_h = build_ja_handwritten_tight_sample(rng, JA_BLOCKS, FONT_CJK, is_drawable)
+        seen_dakuten["hand"] |= any(ch in VOICING_MARKS for ch in "".join(lines_h))
+        seen_placements.add(params_h.get("dakuten_placement"))
+
+        lines_s, params_s = build_ja_sfx_realistic_sample(rng, FONT_CJK, is_drawable)
+        seen_dakuten["sfx"] |= any(ch in VOICING_MARKS for ch in "".join(lines_s))
+        seen_placements.add(params_s.get("dakuten_placement"))
+
+    assert all(seen_dakuten.values()), seen_dakuten
+    assert {"tight", "auto", "loose"}.issubset(seen_placements), seen_placements
+

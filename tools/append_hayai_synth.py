@@ -63,6 +63,7 @@ DEFAULT_NOVEL_DATASET = "OmniAICreator/Japanese-Novels-23M"
 SPLITS = (
     "japanese",
     "japanese_edgecases",
+    "japanese_dakuten",
     "japanese_furigana",
     "sfx",
     "handwritten",
@@ -447,15 +448,25 @@ def _build_override(cfg: dict, preset: str, text: str | None) -> dict:
         override["sfx"] = True
     elif preset == "dialogue_bubble":
         override["draw_bubble"] = True
+        if cfg.get("language") == "ja":
+            override.setdefault("nonstd_dakuten_prob", 0.16)
     elif preset == "dialogue_flat":
         override["draw_bubble"] = False
+        if cfg.get("language") == "ja":
+            override.setdefault("nonstd_dakuten_prob", 0.16)
     elif preset == "dialogue_tight":
         override["draw_bubble"] = False
         override["tight"] = True
+        if cfg.get("language") == "ja":
+            override.setdefault("nonstd_dakuten_prob", 0.16)
     elif preset == "handwritten":
         override.setdefault("irregular", True)
+        if cfg.get("language") == "ja":
+            override.setdefault("nonstd_dakuten_prob", 0.24)
         if cfg.get("kana_bank") and cfg["real_kana"] != "false":
             override.setdefault("real_kana", True)
+    elif preset == "dialogue" and cfg.get("language") == "ja":
+        override.setdefault("nonstd_dakuten_prob", 0.16)
     elif preset == "custom" and not override:
         raise ValueError("--preset custom requires --override-json")
 

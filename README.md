@@ -63,6 +63,7 @@ Regenerate splits in `JustANormalTinkerer/hayai-synth-multilingual` directly via
 ```bash
 python tools/run_ci_split.py --split korean_edgecases --language ko --edgecase-mode ko_all --n-images 50000
 python tools/run_ci_split.py --split japanese_edgecases --language ja --edgecase-mode all --n-images 100000
+python tools/run_ci_split.py --split japanese_dakuten --language ja --edgecase-mode dakuten --n-images 50000
 python tools/run_ci_split.py --split japanese_furigana --language ja --edgecase-mode furigana_all --n-images 50000
 python tools/run_ci_split.py --split realistic --language multi --edgecase-mode realistic_all --n-images 100000
 ```

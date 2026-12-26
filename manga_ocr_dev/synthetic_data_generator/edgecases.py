@@ -97,8 +97,13 @@ def _render_voicing_mark_mask(
     is_drawable_fn,
     safe_draw_fn,
     style: str = "auto",
+    sloppy: bool = False,
 ):
-    """Build a tightly cropped grayscale ('L') mask for a dakuten/handakuten mark."""
+    """Build a tightly cropped grayscale ('L') mask for a dakuten/handakuten mark.
+
+    When ``sloppy=True``, allows wider rotation, size variation, uneven/askew
+    ticks, and slightly deformed rings to emulate messy manga lettering.
+    """
     if style == "auto" and not is_handakuten:
         chosen = str(rng.choice(["font", "brush", "pen"], p=[0.42, 0.38, 0.20]))
     elif is_handakuten:
@@ -107,6 +112,8 @@ def _render_voicing_mark_mask(
         chosen = style
 
     font_path = getattr(font, "path", None)
+    rot_lim = 18.0 if sloppy else 10.0
+    th_lo, th_hi = (0.22, 0.42) if sloppy else (0.24, 0.39)
 
     if chosen == "font" and font_path:
         candidates = ("゜", "ﾟ") if is_handakuten else ("゛", "ﾞ")
@@ -114,7 +121,7 @@ def _render_voicing_mark_mask(
             if not is_drawable_fn(font_path, mark_ch):
                 continue
             try:
-                m_sz = max(8, int(round(cell * float(rng.uniform(0.85, 1.28)))))
+                m_sz = max(8, int(round(cell * float(rng.uniform(0.85, 1.28 if sloppy else 1.22)))))
                 m_font = get_font_fn(font_path, m_sz)
                 canvas = max(32, m_sz * 2)
                 tmp = Image.new("L", (canvas, canvas), 0)
@@ -125,21 +132,22 @@ def _render_voicing_mark_mask(
                     continue
                 crop = tmp.crop(bbox)
                 cw, ch = crop.size
-                target_h = int(round(cell * float(rng.uniform(0.24, 0.40))))
-                if ch > 0 and (ch < cell * 0.20 or ch > cell * 0.46):
+                target_h = int(round(cell * float(rng.uniform(th_lo, th_hi))))
+                if ch > 0 and (sloppy or ch < cell * 0.20 or ch > cell * 0.46):
                     scale = max(0.35, min(2.4, target_h / float(ch)))
+                    sx = scale * (float(rng.uniform(0.88, 1.14)) if sloppy else 1.0)
                     crop = crop.resize(
-                        (max(3, int(round(cw * scale))), max(3, int(round(ch * scale)))),
+                        (max(3, int(round(cw * sx))), max(3, int(round(ch * scale)))),
                         Image.BICUBIC,
                     )
-                rot = float(rng.uniform(-12.0, 12.0))
+                rot = float(rng.uniform(-rot_lim, rot_lim))
                 if abs(rot) > 1.0:
                     crop = crop.rotate(rot, resample=Image.BICUBIC, expand=True, fillcolor=0)
                     bb2 = crop.getbbox()
                     if bb2 is not None:
                         crop = crop.crop(bb2)
-                if not is_handakuten and rng.random() < 0.35 and cell >= 32:
-                    k_sz = int(rng.choice([2, 3])) if cell >= 64 else 2
+                if not is_handakuten and rng.random() < 0.35 and cell >= 36:
+                    k_sz = 2
                     arr = cv2.dilate(np.asarray(crop), np.ones((k_sz, k_sz), np.uint8), iterations=1)
                     crop = Image.fromarray(arr, mode="L")
                 return crop
@@ -148,44 +156,70 @@ def _render_voicing_mark_mask(
 
     ss = 2
     if is_handakuten:
-        diam = max(6, int(round(cell * float(rng.uniform(0.22, 0.34)))))
-        thick = max(2, int(round(diam * float(rng.uniform(0.18, 0.28)))))
-        c_sz = (diam + thick * 2 + 8) * ss
-        tmp = Image.new("L", (c_sz, c_sz), 0)
+        diam = max(6, int(round(cell * float(rng.uniform(0.21 if sloppy else 0.22, 0.36 if sloppy else 0.34)))))
+        aspect_r = float(rng.uniform(0.86, 1.16)) if sloppy else 1.0
+        diam_w = max(5, int(round(diam * aspect_r)))
+        thick = max(2, int(round(diam * float(rng.uniform(0.17 if sloppy else 0.18, 0.28)))))
+        cw_s = (diam_w + thick * 2 + 8) * ss
+        ch_s = (diam + thick * 2 + 8) * ss
+        tmp = Image.new("L", (cw_s, ch_s), 0)
         d = ImageDraw.Draw(tmp)
         pad = (thick + 4) * ss
-        d.ellipse([pad, pad, c_sz - pad, c_sz - pad], outline=255, width=max(2, thick * ss))
-        tmp = tmp.resize((c_sz // ss, c_sz // ss), Image.LANCZOS)
+        d.ellipse([pad, pad, cw_s - pad, ch_s - pad], outline=255, width=max(2, thick * ss))
+        tmp = tmp.resize((max(4, cw_s // ss), max(4, ch_s // ss)), Image.LANCZOS)
+        if sloppy:
+            rot = float(rng.uniform(-rot_lim * 0.7, rot_lim * 0.7))
+            if abs(rot) > 1.0:
+                tmp = tmp.rotate(rot, resample=Image.BICUBIC, expand=True, fillcolor=0)
         bb = tmp.getbbox()
         return tmp.crop(bb) if bb else tmp
 
-    mh = max(8, int(round(cell * float(rng.uniform(0.26, 0.42)))))
-    tick_w = max(2, int(round(cell * float(rng.uniform(0.068, 0.125) if chosen == "brush" else rng.uniform(0.045, 0.082)))))
-    gap = max(tick_w + 2, int(round(cell * float(rng.uniform(0.11, 0.20)))))
-    slant_dx = int(round(mh * float(rng.uniform(-0.08, 0.34))))
-    cw = (abs(slant_dx) + gap + tick_w * 4 + 14) * ss
-    ch = (mh + tick_w * 4 + 14) * ss
+    mh = max(8, int(round(cell * float(rng.uniform(0.24 if sloppy else 0.26, 0.42 if sloppy else 0.40)))))
+    tick_w = max(
+        2,
+        int(
+            round(
+                cell
+                * float(
+                    rng.uniform(0.062 if sloppy else 0.068, 0.118 if sloppy else 0.115)
+                    if chosen == "brush"
+                    else rng.uniform(0.042 if sloppy else 0.045, 0.084 if sloppy else 0.082)
+                )
+            )
+        ),
+    )
+    # Keep minimum horizontal spacing so the two ticks never collapse together
+    min_gap = int(math.ceil(tick_w * 2.0))
+    gap = max(
+        min_gap,
+        int(round(cell * float(rng.uniform(0.11, 0.21 if sloppy else 0.19)))),
+    )
+    slant_dx = int(round(mh * float(rng.uniform(-0.16 if sloppy else -0.08, 0.42 if sloppy else 0.32))))
+    extra_y = int(round(mh * 0.16)) if sloppy else 0
+    cw = (abs(slant_dx) + gap + tick_w * 4 + 16) * ss
+    ch = (mh + extra_y + tick_w * 4 + 16) * ss
     tmp = Image.new("L", (cw, ch), 0)
     d = ImageDraw.Draw(tmp)
-    x_start = (tick_w + 7 + max(0, -slant_dx)) * ss
-    y_start = (tick_w + 7) * ss
+    x_start = (tick_w + 8 + max(0, -slant_dx)) * ss
+    y_start = (tick_w + 8 + extra_y // 2) * ss
 
     for i in range(2):
-        jx0 = int(round(float(rng.uniform(-0.06, 0.06)) * mh * ss))
-        jy0 = int(round(float(rng.uniform(-0.08, 0.08)) * mh * ss))
-        jy1 = int(round(float(rng.uniform(-0.08, 0.08)) * mh * ss))
+        jx0 = int(round(float(rng.uniform(-0.04, 0.04)) * mh * ss))
+        jy0 = int(round(float(rng.uniform(-0.10 if sloppy else -0.07, 0.10 if sloppy else 0.07)) * mh * ss))
+        jy1 = int(round(float(rng.uniform(-0.10 if sloppy else -0.07, 0.10 if sloppy else 0.07)) * mh * ss))
+        dx_i = slant_dx + (int(round(mh * float(rng.uniform(-0.05, 0.05)))) if sloppy else 0)
         x0 = x_start + i * gap * ss + jx0
         y0 = y_start + jy0
-        x1 = x0 + slant_dx * ss
+        x1 = x0 + dx_i * ss
         y1 = y_start + mh * ss + jy1
-        w_ss = max(2, int(round(tick_w * ss * float(rng.uniform(0.85, 1.18)))))
+        w_ss = max(2, int(round(tick_w * ss * float(rng.uniform(0.84, 1.18)))))
         if chosen == "pen":
-            xm = int((x0 + x1) / 2 + float(rng.uniform(-0.12, 0.12)) * mh * ss)
+            xm = int((x0 + x1) / 2 + float(rng.uniform(-0.11, 0.11)) * mh * ss)
             ym = int((y0 + y1) / 2)
             d.line([(x0, y0), (xm, ym), (x1, y1)], fill=255, width=w_ss, joint="curve")
         else:
-            hw0 = max(1, int(round(w_ss * float(rng.uniform(0.42, 0.56)))))
-            hw1 = max(1, int(round(w_ss * float(rng.uniform(0.34, 0.50)))))
+            hw0 = max(1, int(round(w_ss * float(rng.uniform(0.40, 0.56)))))
+            hw1 = max(1, int(round(w_ss * float(rng.uniform(0.32, 0.50)))))
             poly = [(x0 - hw0, y0), (x0 + hw0, y0), (x1 + hw1, y1), (x1 - hw1, y1)]
             d.polygon(poly, fill=255)
         r = max(1, w_ss // 3)
@@ -193,6 +227,10 @@ def _render_voicing_mark_mask(
         d.ellipse([x1 - r, y1 - r, x1 + r, y1 + r], fill=255)
 
     tmp = tmp.resize((max(4, cw // ss), max(4, ch // ss)), Image.LANCZOS)
+    if sloppy:
+        rot = float(rng.uniform(-rot_lim * 0.65, rot_lim * 0.65))
+        if abs(rot) > 1.0:
+            tmp = tmp.rotate(rot, resample=Image.BICUBIC, expand=True, fillcolor=0)
     bb = tmp.getbbox()
     return tmp.crop(bb) if bb else tmp
 
@@ -220,12 +258,21 @@ def draw_attached_voicing_char(
     pcoef=None,
     voicing_seed=None,
     dakuten_style: str = "auto",
+    dakuten_placement: str = "auto",
 ) -> None:
-    """Render kana + attached dakuten/handakuten (e.g. ん゛, ん\u3099, あ゛) with unified stroke & fill."""
+    """Render kana + attached dakuten/handakuten (e.g. ん゛, ん\u3099, あ゛) with unified stroke & fill.
+
+    ``dakuten_placement`` keeps marks anchored cleanly to the upper-right
+    shoulder: ``"tight"`` (classic snug placement), ``"auto"`` (mostly valid
+    with occasional mild/semi-invalid shift), or ``"loose"`` / ``"semi_invalid"``
+    (more frequent mild shoulder offsets, tilt, or slight gap/crowding).
+    """
     base = cluster[:-1]
     mark = cluster[-1]
     is_handakuten = mark in HANDAKUTEN_MARKS
     rng = np.random.default_rng(int(voicing_seed)) if voicing_seed is not None else np.random.default_rng()
+    placement_mode = str(dakuten_placement or "auto").strip().lower()
+    is_loose = placement_mode in ("loose", "semi_invalid", "misplaced", "invalid", "extreme")
 
     cell = int(cell or getattr(font, "size", 48))
     sw = max(0, int(stroke_width or 0))
@@ -234,7 +281,7 @@ def draw_attached_voicing_char(
     total_angle = (270.0 if rotate_mixed else 0.0) + float(angle or 0.0)
     rad = math.radians(total_angle)
     rot_f = abs(math.cos(rad)) + abs(math.sin(rad))
-    pad = sw + max(10, int(round(cell * 0.50)))
+    pad = sw + max(12 if is_loose else 10, int(round(cell * (0.60 if is_loose else 0.54))))
     ink = math.ceil(cell * 1.48) + 2 * pad
     size = max(24, math.ceil(ink * max(ax, ay, 1.0) * rot_f * (1.0 + p)) + 8)
     size += size & 1
@@ -260,6 +307,13 @@ def draw_attached_voicing_char(
         bx0, by0, bx1, by1 = bb
     bh = max(4, by1 - by0)
 
+    if placement_mode == "tight":
+        sloppy = False
+    elif is_loose:
+        sloppy = bool(rng.random() < 0.45)
+    else:
+        sloppy = bool(rng.random() < 0.25)
+
     mark_mask = _render_voicing_mark_mask(
         font,
         cell,
@@ -269,12 +323,41 @@ def draw_attached_voicing_char(
         is_drawable_fn=is_drawable_fn,
         safe_draw_fn=safe_draw_fn,
         style=dakuten_style,
+        sloppy=sloppy,
     )
     mw, mh = mark_mask.size
 
-    # Hug the upper-right shoulder closely so dakuten never looks detached
-    if base in ("ん", "ン", "い", "イ", "し", "レ") and rng.random() < 0.70:
-        # Tucked right into the upper-right pocket (Image 2 style for ん゛)
+    if placement_mode == "tight":
+        variant = "snug"
+    elif is_loose:
+        variant = str(
+            rng.choice(
+                ["snug", "slight_right", "slight_low", "slight_high", "crowded"],
+                p=[0.45, 0.20, 0.14, 0.11, 0.10],
+            )
+        )
+    else:
+        variant = str(
+            rng.choice(
+                ["snug", "slight_right", "slight_low", "slight_high", "crowded"],
+                p=[0.70, 0.11, 0.08, 0.06, 0.05],
+            )
+        )
+
+    if variant == "slight_right":
+        mx = int(round(bx1 + cell * float(rng.uniform(0.06, 0.17 if is_loose else 0.12))))
+        my = int(round(by0 + bh * float(rng.uniform(-0.10, 0.10))))
+    elif variant == "slight_low":
+        mx = int(round(bx1 - mw * float(rng.uniform(0.0, 0.22)) + cell * float(rng.uniform(0.02, 0.10))))
+        my = int(round(by0 + bh * float(rng.uniform(0.10, 0.30 if is_loose else 0.22))))
+    elif variant == "slight_high":
+        mx = int(round(bx1 - mw * float(rng.uniform(0.08, 0.45)) + cell * float(rng.uniform(0.0, 0.08))))
+        my = int(round(by0 - mh * float(rng.uniform(0.16, 0.40 if is_loose else 0.30))))
+    elif variant == "crowded":
+        mx = int(round(bx1 - mw * float(rng.uniform(0.28, 0.58 if is_loose else 0.48))))
+        my = int(round(by0 + bh * float(rng.uniform(-0.04, 0.14))))
+    elif base in ("ん", "ン", "い", "イ", "し", "レ") and rng.random() < 0.70:
+        # Tucked right into the upper-right pocket (for ん゛)
         mx = int(round(bx1 - mw * float(rng.uniform(0.32, 0.62)) + cell * float(rng.uniform(0.0, 0.06))))
         my = int(round(by0 - mh * float(rng.uniform(-0.10, 0.14)) + bh * float(rng.uniform(0.0, 0.08))))
     elif rng.random() < 0.75:
@@ -1607,7 +1690,50 @@ def apply_scan_edgecase_artifacts_bgr(img, params: dict, *, is_clean: bool = Fal
 # =============================================================================
 # Targeted ~100k edge-case dataset generator (called by modal/modal_app.py)
 # =============================================================================
-_RE_VOICABLE_NONSTD = frozenset("んあいうえおぁぃぅぇぉンアイウエオ")
+_RE_VOICABLE_NONSTD_CORE = frozenset("んあいうえおぁぃぅぇぉっゃゅょゎンアイウエオァィゥェォッャュョヮー")
+_RE_VOICABLE_NONSTD = frozenset(
+    "んあいうえおぁぃぅぇぉゃゅょっゎやゆよわをゐゑなにぬねのまみむめもらりるれろ"
+    "ンアイウエオァィゥェォャュョッヮヤユヨワヲヰヱナニヌネノマミムメモラリルレロー"
+)
+
+
+def inject_nonstd_dakuten(
+    text: str,
+    rng,
+    *,
+    dakuten_char: str = "゛",
+    prob: float = 1.0,
+    max_marks: int = 2,
+    allow_consonant: bool = True,
+    allow_handakuten_prob: float = 0.04,
+) -> str:
+    """Attach non-standard voicing marks (e.g. ん゛, あ゛, っ゛, ン゛, ー゛) onto eligible kana.
+
+    Never stacks two voicing marks onto the same base character, and preserves
+    exact ground-truth alignment because the returned string is drawn verbatim.
+    """
+    if not text or prob <= 0.0:
+        return text
+    r_val = float(rng.random()) if hasattr(rng, "random") else float(np.random.random())
+    if r_val >= prob:
+        return text
+    clusters = split_graphemes_with_voicing(text)
+    core_elig = [i for i, cl in enumerate(clusters) if len(cl) == 1 and cl in _RE_VOICABLE_NONSTD_CORE]
+    all_elig = (
+        [i for i, cl in enumerate(clusters) if len(cl) == 1 and cl in _RE_VOICABLE_NONSTD]
+        if allow_consonant
+        else core_elig
+    )
+    if not all_elig:
+        return text
+    use_core = bool(core_elig) and (not allow_consonant or float(rng.random()) < 0.58)
+    pool = core_elig if use_core else all_elig
+    k = 1 if (len(pool) == 1 or max_marks <= 1 or float(rng.random()) < 0.52) else min(len(pool), int(max_marks))
+    chosen = rng.choice(pool, size=k, replace=False)
+    for idx in np.atleast_1d(chosen):
+        mark = "゜" if (allow_handakuten_prob > 0.0 and float(rng.random()) < allow_handakuten_prob) else dakuten_char
+        clusters[int(idx)] = clusters[int(idx)] + mark
+    return "".join(clusters)
 _RE_STD_VOICED = re.compile(
     r"[がぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽゔガギグゲゴザジズゼゾダヂヅデドバビブベボパピプペポヴ]"
 )
@@ -2104,6 +2230,9 @@ def build_dense_block_sample(
         raise ValueError("insufficient lines for dense block")
 
     # Strict drawability check across unique characters (fast, zero tofu, never truncates labels!)
+    if _rand_bool(rng, 0.32):
+        idx_line = _rand_int(rng, 0, len(lines))
+        lines[idx_line] = inject_nonstd_dakuten(lines[idx_line], rng, prob=1.0, max_marks=2)
     for ch in set("".join(lines)):
         if ch not in VOICING_MARKS and not is_drawable_fn(font_path, ch):
             raise ValueError(f"font cannot draw {ch!r}")
@@ -2143,6 +2272,7 @@ def build_dense_block_sample(
         "vertical": True,
         "line_height": _rand_float(rng, 0.02, 0.22),
         "letter_spacing": _rand_float(rng, -0.06, 0.04),
+        "dakuten_placement": _rand_choice(rng, ("tight", "auto", "loose"), p=[0.28, 0.46, 0.26]),
         "text_color": text_color,
         "color_mode": "solid",
         "stroke_size": stroke_size,
@@ -2282,6 +2412,8 @@ def build_short_utterance_sample(
     text = text.strip()
     if not text:
         raise ValueError("empty short utterance")
+    if _rand_bool(rng, 0.42):
+        text = inject_nonstd_dakuten(text, rng, prob=1.0, max_marks=2)
     for ch in set(text):
         if ch not in VOICING_MARKS and not is_drawable_fn(font_path, ch):
             raise ValueError(f"font cannot draw {ch!r}")
@@ -2309,6 +2441,7 @@ def build_short_utterance_sample(
         "hard_warp": _rand_bool(rng, 0.35),
         "panel_gutter": _rand_bool(rng, 0.22),
         "scanner_dust": _rand_bool(rng, 0.25),
+        "dakuten_placement": _rand_choice(rng, ("tight", "auto", "loose"), p=[0.24, 0.46, 0.30]),
         "no_invert": True,
     }
     return [text], params
@@ -2346,6 +2479,9 @@ def build_whisper_thought_sample(
     lines = _wrap_to_bubble_lines(raw_lines, max_chars=_rand_int(rng, 9, 15), max_lines=_rand_int(rng, 3, 6))
     if not lines:
         raise ValueError("empty whisper block")
+    if _rand_bool(rng, 0.22):
+        idx_line = _rand_int(rng, 0, len(lines))
+        lines[idx_line] = inject_nonstd_dakuten(lines[idx_line], rng, prob=1.0, max_marks=1, allow_consonant=True)
     for ch in set("".join(lines)):
         if ch not in VOICING_MARKS and not is_drawable_fn(font_path, ch):
             raise ValueError(f"font cannot draw {ch!r}")
@@ -2372,6 +2508,7 @@ def build_whisper_thought_sample(
         "fold_crease": _rand_bool(rng, 0.15),
         "gutter_shadow": _rand_bool(rng, 0.30),
         "panel_gutter": _rand_bool(rng, 0.20),
+        "dakuten_placement": _rand_choice(rng, ("auto", "loose"), p=[0.55, 0.45]),
         "no_invert": True,
         "min_effective_font": CLEAN_BG_MIN_EFFECTIVE_FONT,
     }
@@ -2407,6 +2544,9 @@ def build_shout_burst_sample(
     lines = [ln for ln in lines if ln]
     if not lines:
         raise ValueError("empty shout sample")
+    if _rand_bool(rng, 0.44):
+        idx_line = _rand_int(rng, 0, len(lines))
+        lines[idx_line] = inject_nonstd_dakuten(lines[idx_line], rng, prob=1.0, max_marks=2)
     for ch in set("".join(lines)):
         if ch not in VOICING_MARKS and not is_drawable_fn(font_path, ch):
             raise ValueError(f"font cannot draw {ch!r}")
@@ -2440,6 +2580,7 @@ def build_shout_burst_sample(
         "block_rotate": _rand_float(rng, -10.0, 10.0) if _rand_bool(rng, 0.45) else 0.0,
         "photocopy": _rand_bool(rng, 0.22),
         "scanner_dust": _rand_bool(rng, 0.28),
+        "dakuten_placement": _rand_choice(rng, ("tight", "auto", "loose"), p=[0.22, 0.46, 0.32]),
         "no_invert": True,
     }
     return lines, params
@@ -2532,6 +2673,7 @@ def build_hard_scan_sample(
         "panel_gutter": _rand_bool(rng, 0.35),
         "gutter_shadow": _rand_bool(rng, 0.55),
         "ordered_dither": _rand_bool(rng, 0.25),
+        "dakuten_placement": _rand_choice(rng, ("tight", "auto", "loose"), p=[0.28, 0.44, 0.28]),
     })
     return lines, params
 
@@ -2629,30 +2771,33 @@ def build_dakuten_sample(
     r = float(rng.random())
 
     def _attach_dakuten_to_real_utterance(utt: str) -> str:
-        clusters = split_graphemes_with_voicing(utt)
-        elig = [i for i, cl in enumerate(clusters) if len(cl) == 1 and cl in _RE_VOICABLE_NONSTD]
-        if not elig:
-            return utt
-        k = 1 if (len(elig) == 1 or rng.random() < 0.72) else 2
-        for idx in rng.choice(elig, size=k, replace=False):
-            clusters[int(idx)] = clusters[int(idx)] + d
-        return "".join(clusters)
+        return inject_nonstd_dakuten(
+            utt,
+            rng,
+            dakuten_char=d,
+            prob=1.0,
+            max_marks=2 if rng.random() < 0.55 else 3,
+            allow_consonant=True,
+            allow_handakuten_prob=0.08,
+        )
 
-    # Scale real_dakuten probability by pool size so rare lines never over-repeat
-    real_dak_p = min(0.30, len(real_dakuten or []) / 10_000.0)
+    # Strongly prioritize non-standard voicing marks on unvoicable kana
+    real_dak_p = min(0.32, len(real_dakuten or []) / 10_000.0)
     if real_dakuten and r < real_dak_p:
         raw = _clean_jp_line(str(real_dakuten[int(rng.integers(0, len(real_dakuten)))]))
         lines = [re.sub(r"[゛\u3099ﾞ]", d, raw)]
-    elif real_exclam and r < 0.68:
+    elif real_exclam and r < 0.86:
         raw = _clean_jp_line(str(real_exclam[int(rng.integers(0, len(real_exclam)))]))
         lines = [_attach_dakuten_to_real_utterance(raw)]
-        if rng.random() < 0.18:
+        if rng.random() < 0.24:
             raw2 = _clean_jp_line(str(real_exclam[int(rng.integers(0, len(real_exclam)))]))
             lines.append(_attach_dakuten_to_real_utterance(raw2))
     elif real_voiced:
-        lines = [_clean_jp_line(str(real_voiced[int(rng.integers(0, len(real_voiced)))]))]
-        if rng.random() < 0.20:
-            lines.append(_clean_jp_line(str(real_voiced[int(rng.integers(0, len(real_voiced)))])))
+        raw_v = _clean_jp_line(str(real_voiced[int(rng.integers(0, len(real_voiced)))]))
+        lines = [_attach_dakuten_to_real_utterance(raw_v) if rng.random() < 0.75 else raw_v]
+        if rng.random() < 0.22:
+            raw_v2 = _clean_jp_line(str(real_voiced[int(rng.integers(0, len(real_voiced)))]))
+            lines.append(_attach_dakuten_to_real_utterance(raw_v2) if rng.random() < 0.75 else raw_v2)
     elif real_dakuten:
         raw = _clean_jp_line(str(real_dakuten[int(rng.integers(0, len(real_dakuten)))]))
         lines = [re.sub(r"[゛\u3099ﾞ]", d, raw)]
@@ -2715,6 +2860,7 @@ def build_dakuten_sample(
         "irregular": use_irregular,
         "small_kana": True,
         "dakuten_style": str(rng.choice(["auto", "brush", "pen", "font"], p=[0.35, 0.35, 0.15, 0.15])),
+        "dakuten_placement": str(rng.choice(["tight", "auto", "loose"], p=[0.26, 0.44, 0.30])),
     }
     if use_irregular:
         params.update({
@@ -3089,6 +3235,8 @@ def run_edgecase_pipeline(
         "paragraph": "clean_paragraph",
         "multiline": "clean_paragraph",
         "dakuten": "dakuten",
+        "japanese_dakuten": "dakuten",
+        "ja_dakuten": "dakuten",
         "handakuten": "dakuten",
         "voicing": "dakuten",
         "dense_block": "dense_block",
@@ -3220,10 +3368,10 @@ def run_edgecase_pipeline(
     other_share = max(0.15, 1.0 - p_ratio)
     mix_weights = (
         ("clean_paragraph", 1.0 - other_share),
-        ("dakuten", other_share * 0.14),
-        ("dense_block", other_share * 0.11),
-        ("warped_dense", other_share * 0.07),
-        ("hard_scan", other_share * 0.08),
+        ("dakuten", other_share * 0.18),
+        ("dense_block", other_share * 0.10),
+        ("warped_dense", other_share * 0.06),
+        ("hard_scan", other_share * 0.07),
         ("ruby", other_share * 0.07),
         ("whisper", other_share * 0.05),
         ("shout", other_share * 0.04),
@@ -3236,7 +3384,7 @@ def run_edgecase_pipeline(
         ("steep_rotate", other_share * 0.03),
         ("mixed_script", other_share * 0.03),
         ("backpage_bleed", other_share * 0.03),
-        ("anthology", other_share * 0.07),
+        ("anthology", other_share * 0.06),
         ("hard_negative", other_share * 0.04),
     )
     cum_slots: list[tuple[int, str]] = []

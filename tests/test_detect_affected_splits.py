@@ -35,7 +35,11 @@ def test_japanese_edgecases_extra_only():
 
 
 def test_edgecases_py_hunk_scoping():
-    ja_diff = "@@ -2600,3 +2600,3 @@ def build_dakuten_sample(\n-a\n+b\n"
+    dak_diff = "@@ -2600,3 +2600,3 @@ def build_dakuten_sample(\n-a\n+b\n"
+    splits, _ = detect_affected_splits(["manga_ocr_dev/synthetic_data_generator/edgecases.py"], edgecases_diff=dak_diff)
+    assert splits == ["japanese_edgecases", "japanese_dakuten"]
+
+    ja_diff = "@@ -2400,3 +2400,3 @@ def build_shout_burst_sample(\n-a\n+b\n"
     splits, _ = detect_affected_splits(["manga_ocr_dev/synthetic_data_generator/edgecases.py"], edgecases_diff=ja_diff)
     assert splits == ["japanese_edgecases"]
 
@@ -53,7 +57,7 @@ def test_renderer_affects_all_splits():
 
 def test_real_kana_affects_japanese_only():
     splits, _ = detect_affected_splits(["manga_ocr_dev/real_kana/bank.py"])
-    assert splits == ["japanese", "japanese_edgecases", "realistic"]
+    assert splits == ["japanese", "japanese_edgecases", "japanese_dakuten", "realistic"]
 
 
 def test_generator_affects_standard_splits():

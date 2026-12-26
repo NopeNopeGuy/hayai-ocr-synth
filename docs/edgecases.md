@@ -17,6 +17,9 @@ export HF_TOKEN="..."
 # Japanese edge cases
 python tools/run_ci_split.py --split japanese_edgecases --language ja --edgecase-mode all --n-images 100000
 
+# Japanese non-standard dakuten/handakuten split
+python tools/run_ci_split.py --split japanese_dakuten --language ja --edgecase-mode dakuten --n-images 50000
+
 # Korean manhwa/webtoon edge cases
 python tools/run_ci_split.py --split korean_edgecases --language ko --edgecase-mode ko_all --n-images 50000
 

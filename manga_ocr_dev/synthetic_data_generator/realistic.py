@@ -38,6 +38,7 @@ from manga_ocr_dev.synthetic_data_generator.edgecases import (
     _make_preview_png,
     _write_hf_parquet_shard,
     categorize_ja_fonts,
+    inject_nonstd_dakuten,
     load_ja_corpora,
     split_graphemes_with_voicing,
 )
@@ -433,6 +434,11 @@ def build_ja_printed_tight_sample(
         vertical = _rng_bool(rng, 0.86)
 
     lines = [ln for ln in lines if ln]
+    if lines and _rng_bool(rng, 0.24):
+        idx_ln = _rng_int(rng, 0, len(lines))
+        lines[idx_ln] = inject_nonstd_dakuten(
+            lines[idx_ln], rng, prob=1.0, max_marks=2, allow_consonant=True, allow_handakuten_prob=0.06
+        )
     _assert_all_drawable(lines, font_path, is_drawable_fn)
 
     dark_box = _rng_bool(rng, 0.14)
@@ -473,6 +479,7 @@ def build_ja_printed_tight_sample(
         "trunc_prob": 0.0,
         "fg_occlude_prob": 0.04,
         "no_invert": True,
+        "dakuten_placement": _rng_choice(rng, ("tight", "auto", "loose"), p=[0.28, 0.46, 0.26]),
         "min_output_side": 20,
         "min_effective_font": 10.0,
         "allow_thin_strip": True,
@@ -501,6 +508,11 @@ def build_ja_handwritten_tight_sample(
     lines = _wrap_text(raw, max_chars=_rng_int(rng, 4, 12), max_lines=n_lines)
     if not lines:
         raise ValueError("empty handwritten lines")
+    if _rng_bool(rng, 0.42):
+        idx_ln = _rng_int(rng, 0, len(lines))
+        lines[idx_ln] = inject_nonstd_dakuten(
+            lines[idx_ln], rng, prob=1.0, max_marks=2, allow_consonant=True, allow_handakuten_prob=0.08
+        )
     _assert_all_drawable(lines, font_path, is_drawable_fn)
 
     on_art = _rng_bool(rng, 0.25)
@@ -548,6 +560,7 @@ def build_ja_handwritten_tight_sample(
         "trunc_prob": 0.0,
         "fg_occlude_prob": 0.05 if on_art else 0.0,
         "no_invert": True,
+        "dakuten_placement": _rng_choice(rng, ("tight", "auto", "loose"), p=[0.24, 0.44, 0.32]),
         "min_output_side": 20,
         "min_effective_font": 10.0,
         "allow_thin_strip": True,
@@ -587,6 +600,10 @@ def build_ja_sfx_realistic_sample(
     cls = split_graphemes_with_voicing(sfx_txt)
     if len(cls) > 4 and _rng_bool(rng, 0.65):
         sfx_txt = "".join(cls[: _rng_int(rng, 1, 5)])
+    if _rng_bool(rng, 0.48):
+        sfx_txt = inject_nonstd_dakuten(
+            sfx_txt, rng, prob=1.0, max_marks=2, allow_consonant=True, allow_handakuten_prob=0.06
+        )
     sfx_txt = _maybe_append_symbol(rng, sfx_txt, _JA_SFX_TAILS, font_path, is_drawable_fn, prob=0.36)
     _assert_all_drawable([sfx_txt], font_path, is_drawable_fn)
 
@@ -652,6 +669,7 @@ def build_ja_sfx_realistic_sample(
         "trunc_prob": 0.0,
         "fg_occlude_prob": 0.0,
         "no_invert": True,
+        "dakuten_placement": _rng_choice(rng, ("tight", "auto", "loose"), p=[0.22, 0.44, 0.34]),
         "min_output_side": 20,
         "min_effective_font": 10.0,
         "allow_thin_strip": True,
@@ -672,6 +690,9 @@ def build_ja_stylized_title_sample(
     vertical = _rng_bool(rng, 0.58)
     lines = _wrap_text(raw, max_chars=_rng_int(rng, 4, 10), max_lines=_rng_int(rng, 1, 3))
     lines = [ln for ln in lines if ln]
+    if lines and _rng_bool(rng, 0.22):
+        idx_ln = _rng_int(rng, 0, len(lines))
+        lines[idx_ln] = inject_nonstd_dakuten(lines[idx_ln], rng, prob=1.0, max_marks=1, allow_consonant=True)
     _assert_all_drawable(lines, font_path, is_drawable_fn)
 
     style = _rng_choice(rng, ("soft_glow_dark", "soft_glow_light", "gray_outline", "bold_clean", "dark_bar"))
@@ -731,6 +752,7 @@ def build_ja_stylized_title_sample(
         "raw_scan_hard": False,
         "trunc_prob": 0.0,
         "no_invert": True,
+        "dakuten_placement": _rng_choice(rng, ("tight", "auto", "loose"), p=[0.30, 0.44, 0.26]),
         "min_output_side": 22,
         "min_effective_font": 11.0,
         "allow_thin_strip": True,

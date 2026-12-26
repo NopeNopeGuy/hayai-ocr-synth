@@ -276,3 +276,55 @@ def test_new_edgecase_builders_and_ruby_gt_invariant(tmp_path):
     img, _ = r.render(hs_lines, override_css_params=hs_params)
     assert min(img.shape[:2]) >= 32
 
+
+@pytest.mark.skipif(not os.path.exists(FONT), reason="test font not available")
+def test_inject_nonstd_dakuten_and_placement_modes(tmp_path):
+    from manga_ocr_dev.synthetic_data_generator.edgecases import (
+        VOICING_MARKS,
+        inject_nonstd_dakuten,
+        split_graphemes_with_voicing,
+    )
+
+    rng = np.random.default_rng(7)
+    out = inject_nonstd_dakuten("あいうえおんっー", rng, prob=1.0, max_marks=2, allow_handakuten_prob=0.0)
+    assert any(ch in VOICING_MARKS for ch in out)
+    # Never double-stack two voicing marks on the same base character
+    out2 = inject_nonstd_dakuten("あ゛", rng, prob=1.0, max_marks=2)
+    assert out2 == "あ゛"
+    # Expanded consonant pool works too
+    out3 = inject_nonstd_dakuten("なにぬ", rng, prob=1.0, max_marks=1, allow_consonant=True, allow_handakuten_prob=0.0)
+    assert any(ch in VOICING_MARKS for ch in out3)
+    assert all(len(cl) <= 2 for cl in split_graphemes_with_voicing(out3))
+
+    bg = np.full((240, 240, 3), 255, dtype=np.uint8)
+    bg_p = str(tmp_path / "bg_dak.jpg")
+    cv2.imwrite(bg_p, bg)
+    r = Renderer(background_df=pd.DataFrame([{"path": bg_p, "h": 240, "w": 240, "ratio": 1.0}]))
+
+    renders = {}
+    for mode in ("tight", "auto", "loose"):
+        np.random.seed(123)
+        img, _ = r.render_text(
+            ["ん゛あ゛っ゛ー゛"],
+            {
+                "lang": "ja",
+                "font_path": FONT,
+                "font_size": 54,
+                "vertical": True,
+                "stroke_size": 0,
+                "shadow_size": 0,
+                "hollow": False,
+                "faint": False,
+                "distress": False,
+                "extrude": False,
+                "dakuten_placement": mode,
+            },
+        )
+        assert img.dtype == np.uint8 and img.ndim == 3 and img.shape[2] == 4
+        assert (img[:, :, 3] > 20).sum() > 200
+        renders[mode] = img
+    # Loose placement mode expands pad relative to tight/auto
+    assert renders["loose"].shape[0] > renders["tight"].shape[0]
+    assert renders["loose"].shape[1] > renders["tight"].shape[1]
+
+

@@ -209,6 +209,28 @@ class SyntheticDataGenerator:
         if not lines:
             raise ValueError("no renderable text after filtering by font support")
         override_css_params = params_in
+        if lang == "ja":
+            override_css_params.setdefault(
+                "dakuten_placement",
+                str(np.random.choice(["tight", "auto", "loose"], p=[0.28, 0.46, 0.26])),
+            )
+            nonstd_p = float(override_css_params.pop("nonstd_dakuten_prob", 0.22 if text is None else 0.0))
+            if nonstd_p > 0.0 and lines and np.random.random() < nonstd_p:
+                font_path_d = override_css_params["font_path"]
+                d_mark = next((m for m in ("゛", "\u3099", "ﾞ") if m in vocab or is_drawable(font_path_d, m)), None)
+                if d_mark is not None:
+                    from manga_ocr_dev.synthetic_data_generator.edgecases import inject_nonstd_dakuten
+
+                    idx_ln = int(np.random.randint(0, len(lines)))
+                    lines[idx_ln] = inject_nonstd_dakuten(
+                        lines[idx_ln],
+                        np.random.default_rng(int(np.random.randint(0, 2**31 - 1))),
+                        dakuten_char=d_mark,
+                        prob=1.0,
+                        max_marks=2 if np.random.random() < 0.35 else 1,
+                        allow_consonant=True,
+                        allow_handakuten_prob=0.06 if ("゜" in vocab or is_drawable(font_path_d, "゜")) else 0.0,
+                    )
         text_gt = "\n".join(lines)
         if lang == "en" and _is_unicase_font(override_css_params["font_path"]):
             text_gt = text_gt.upper()
@@ -531,6 +553,11 @@ class SyntheticDataGenerator:
             lines = [sfx_text[:cut], sfx_text[cut:]]
         text_gt = "\n".join(lines)
 
+        if lang == "ja":
+            override_css_params.setdefault(
+                "dakuten_placement",
+                str(np.random.choice(["tight", "auto", "loose"], p=[0.20, 0.46, 0.34])),
+            )
         override_css_params["_skip_tofu_check"] = True
         return lines, text_gt, override_css_params
 
