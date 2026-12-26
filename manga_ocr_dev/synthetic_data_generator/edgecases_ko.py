@@ -963,6 +963,7 @@ def run_ko_edgecase_pipeline(
     resume: bool = True,
     override_previous: bool = False,
     override_scope: str = "split",
+    delete_patterns: list[str] | tuple[str, ...] | str | None = None,
     preview_n: int = 8,
     skip_preview: bool = False,
     preview_only: bool = False,
@@ -1145,15 +1146,31 @@ def run_ko_edgecase_pipeline(
         api = HfApi(token=hf_token)
         api.create_repo(repo_id=hf_dataset, repo_type="dataset", private=True, exist_ok=True)
         remote_files = set(api.list_repo_files(hf_dataset, repo_type="dataset"))
-        delete_patterns = None
-        if override_previous:
-            delete_patterns = (
-                f"data/{split}-append-*.parquet"
+        resolved_deletes = None
+        if delete_patterns:
+            raw_dp = [delete_patterns] if isinstance(delete_patterns, str) else list(delete_patterns)
+            resolved_deletes = []
+            for entry in raw_dp:
+                for part in str(entry).split(","):
+                    clean = part.strip().replace("\\", "/").lstrip("/")
+                    if clean.startswith("data/"):
+                        clean = clean[5:]
+                    if clean and clean not in resolved_deletes:
+                        resolved_deletes.append(clean)
+            resolved_deletes = resolved_deletes or None
+        if resolved_deletes:
+            delete_patterns_arg = resolved_deletes
+            new_shards = shards
+        elif override_previous:
+            # delete_patterns in upload_folder is relative to path_in_repo ("data")
+            delete_patterns_arg = (
+                f"{split}-append-*.parquet"
                 if override_scope == "split"
-                else f"data/{split}-append-{run_id}-*.parquet"
+                else f"{split}-append-{run_id}-*.parquet"
             )
             new_shards = shards
         else:
+            delete_patterns_arg = None
             new_shards = [p for p in shards if f"data/{p.name}" not in remote_files]
         rows_to_add = sum(pq.ParquetFile(p).metadata.num_rows for p in new_shards)
         if new_shards:
@@ -1164,14 +1181,15 @@ def run_ko_edgecase_pipeline(
                 folder_path=str(data_dir),
                 path_in_repo="data",
                 allow_patterns=[p.name for p in new_shards],
-                delete_patterns=delete_patterns,
+                delete_patterns=delete_patterns_arg,
                 commit_message=f"Add {rows_to_add:,} Korean edge-case synthetic crops ({split}, {mode})",
             )
 
     if push_to_hub and update_card and run_script_fn is not None and (rows_to_add or (override_previous and override_scope == "split")):
         card_script = repo_dir / "tools" / "append_hayai_synth.py"
-        card_flag = "--set" if (override_previous and override_scope == "split") else "--add"
-        card_val = total_rows if (override_previous and override_scope == "split") else rows_to_add
+        card_is_full = bool(override_previous and override_scope == "split" and not delete_patterns)
+        card_flag = "--set" if card_is_full else "--add"
+        card_val = total_rows if card_is_full else rows_to_add
         card_cmd = ["update-card", "--repo-id", hf_dataset, card_flag, f"{split}={card_val}", "--token", hf_token]
         if dry_run_card:
             card_cmd.append("--dry-run")

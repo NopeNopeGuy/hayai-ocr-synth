@@ -4,8 +4,8 @@
 Intended for manual GitHub Actions ``workflow_dispatch`` runs of
 ``.github/workflows/regenerate-hf-splits.yml`` (and local CLI runs).
 Downloads language-specific fonts from ``JustANormalTinkerer/manga-ocr-multilingual-fonts``,
-streams/reuses AnimeText backgrounds, generates parquet shards, and atomically
-replaces the target split in ``JustANormalTinkerer/hayai-synth-multilingual``.
+streams/reuses AnimeText backgrounds, generates parquet shards, and uploads or
+overrides target parquet files/runs in ``JustANormalTinkerer/hayai-synth-multilingual``.
 """
 
 from __future__ import annotations
@@ -33,11 +33,31 @@ LANG_FONT_FOLDERS = {
 }
 
 
+def _normalize_delete_patterns(raw_items: list[str] | None) -> list[str]:
+    if not raw_items:
+        return []
+    out: list[str] = []
+    for entry in raw_items:
+        for part in str(entry).split(","):
+            clean = part.strip().replace("\\", "/").lstrip("/").removeprefix("data/")
+            if clean and clean not in out:
+                out.append(clean)
+    return out
+
+
 def _resolve_fonts(fonts_dataset: str, language: str, dest: Path, hf_token: str | None) -> Path:
     from huggingface_hub import snapshot_download
 
     dest.mkdir(parents=True, exist_ok=True)
-    patterns = [f"{folder}/**" for folder in LANG_FONT_FOLDERS.get(language, [])] or None
+    if language == "multi":
+        folders: list[str] = []
+        for lg_folders in LANG_FONT_FOLDERS.values():
+            for fld in lg_folders:
+                if fld not in folders:
+                    folders.append(fld)
+        patterns = [f"{folder}/**" for folder in folders]
+    else:
+        patterns = [f"{folder}/**" for folder in LANG_FONT_FOLDERS.get(language, [])] or None
     print(f"Downloading fonts for lang={language!r} from {fonts_dataset} -> {dest} (patterns={patterns})...")
     snapshot_download(
         repo_id=fonts_dataset,
@@ -124,10 +144,29 @@ def _run_subprocess(script_path: Path, args: list[str]) -> None:
         raise RuntimeError(f"Command failed with exit code {res.returncode}: {cmd}")
 
 
+def _resolve_override_settings(
+    split: str,
+    run_id: str,
+    override_mode: str,
+    explicit_delete_patterns: list[str],
+) -> tuple[bool, str, list[str]]:
+    """Return ``(override_previous, override_scope, effective_delete_patterns)``."""
+    mode = (override_mode or "split").strip().lower()
+    if mode not in ("split", "run", "append"):
+        raise ValueError(f"Invalid --override-mode={override_mode!r}; expected split | run | append")
+    if explicit_delete_patterns:
+        return True, ("run" if mode == "run" else "split"), explicit_delete_patterns
+    if mode == "append":
+        return False, "split", []
+    if mode == "run":
+        return True, "run", [f"{split}-append-{run_id}-*.parquet"]
+    return True, "split", [f"{split}-append-*.parquet"]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--split", required=True)
-    parser.add_argument("--language", required=True, choices=("ja", "ko", "zh", "en"))
+    parser.add_argument("--language", required=True, choices=("ja", "ko", "zh", "en", "multi"))
     parser.add_argument("--hf-dataset", default=DEFAULT_HF_DATASET)
     parser.add_argument("--fonts-dataset", default=DEFAULT_FONTS_DATASET)
     parser.add_argument("--edgecase-mode", default="")
@@ -137,10 +176,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workers", type=int, default=max(1, os.cpu_count() or 1))
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--jpeg-quality", type=int, default=95)
+    parser.add_argument("--lowres-prob", type=float, default=0.38)
     parser.add_argument("--stream-bg-images", type=int, default=200)
     parser.add_argument("--cache-dir", default=".ci_synth_cache")
     parser.add_argument("--out-dir", default=".ci_synth_out")
     parser.add_argument("--run-id", default="")
+    parser.add_argument(
+        "--override-mode",
+        default="split",
+        choices=("split", "run", "append"),
+        help="split: replace all split shards; run: replace only shards matching --run-id; append: keep existing shards",
+    )
+    parser.add_argument(
+        "--delete-patterns",
+        action="append",
+        default=None,
+        help="Explicit glob(s) under data/ to delete atomically on upload (repeatable or comma-separated)",
+    )
+    parser.add_argument("--skip-card-update", action="store_true", help="Do not modify dataset README.md counts")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-push", action="store_true")
     args = parser.parse_args(argv)
@@ -150,7 +203,13 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.setdefault("MKL_NUM_THREADS", "1")
     os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 
-    run_id = args.run_id or f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
+    run_id = args.run_id.strip() or f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
+    explicit_deletes = _normalize_delete_patterns(args.delete_patterns)
+    override_previous, override_scope, effective_deletes = _resolve_override_settings(
+        args.split, run_id, args.override_mode, explicit_deletes
+    )
+    update_card = not args.skip_card_update
+
     cache_root = Path(args.cache_dir).resolve()
     out_path = Path(args.out_dir).resolve() / args.split
     out_path.mkdir(parents=True, exist_ok=True)
@@ -161,7 +220,9 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"[dry-run] Would regenerate split={args.split!r} lang={args.language!r} "
             f"edgecase_mode={args.edgecase_mode!r} n_images={args.n_images:,} "
-            f"workers={args.workers} -> {args.hf_dataset}"
+            f"rows_per_shard={args.rows_per_shard:,} run_id={run_id!r} "
+            f"override_mode={args.override_mode!r} delete_patterns={effective_deletes} "
+            f"update_card={update_card} workers={args.workers} -> {args.hf_dataset}"
         )
         return 0
 
@@ -175,6 +236,38 @@ def main(argv: list[str] | None = None) -> int:
 
     lines_cache = cache_root / "lines"
     ec_mode = (args.edgecase_mode or "").strip().lower()
+
+    if args.split == "realistic" or args.language == "multi" or ec_mode.startswith("realistic"):
+        from manga_ocr_dev.synthetic_data_generator.realistic import run_realistic_pipeline
+
+        run_realistic_pipeline(
+            edgecase_mode=ec_mode or "realistic_all",
+            repo_dir=REPO_ROOT,
+            resolved_fonts_root=fonts_dir,
+            resolved_bg_dir=bg_dir,
+            cache_lines_dir=lines_cache,
+            out_path=out_path,
+            hf_dataset=args.hf_dataset,
+            hf_token=hf_token,
+            split=args.split,
+            run_id=run_id,
+            n_images=args.n_images,
+            rows_per_shard=args.rows_per_shard,
+            workers=args.workers,
+            seed=args.seed,
+            jpeg_quality=args.jpeg_quality,
+            lowres_prob=args.lowres_prob,
+            resume=False,
+            override_previous=override_previous,
+            override_scope=override_scope,
+            delete_patterns=explicit_deletes or None,
+            skip_preview=True,
+            preview_only=False,
+            push_to_hub=push_to_hub,
+            update_card=update_card,
+            run_script_fn=_run_subprocess,
+        )
+        return 0
 
     if args.split == "japanese_furigana" or ec_mode in ("furigana_all", "ja_furigana", "japanese_furigana"):
         from manga_ocr_dev.synthetic_data_generator.furigana import run_furigana_pipeline
@@ -196,12 +289,13 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             jpeg_quality=args.jpeg_quality,
             resume=False,
-            override_previous=True,
-            override_scope="split",
+            override_previous=override_previous,
+            override_scope=override_scope,
+            delete_patterns=explicit_deletes or None,
             skip_preview=True,
             preview_only=False,
             push_to_hub=push_to_hub,
-            update_card=True,
+            update_card=update_card,
             run_script_fn=_run_subprocess,
         )
         return 0
@@ -227,12 +321,13 @@ def main(argv: list[str] | None = None) -> int:
                 seed=args.seed,
                 jpeg_quality=args.jpeg_quality,
                 resume=False,
-                override_previous=True,
-                override_scope="split",
+                override_previous=override_previous,
+                override_scope=override_scope,
+                delete_patterns=explicit_deletes or None,
                 skip_preview=True,
                 preview_only=False,
                 push_to_hub=push_to_hub,
-                update_card=True,
+                update_card=update_card,
                 run_script_fn=_run_subprocess,
             )
         else:
@@ -260,13 +355,14 @@ def main(argv: list[str] | None = None) -> int:
                 jpeg_quality=args.jpeg_quality,
                 lines_path="",
                 resume=False,
-                override_previous=True,
-                override_scope="split",
+                override_previous=override_previous,
+                override_scope=override_scope,
+                delete_patterns=explicit_deletes or None,
                 preview_n=0,
                 skip_preview=True,
                 preview_only=False,
                 push_to_hub=push_to_hub,
-                update_card=True,
+                update_card=update_card,
                 dry_run_card=False,
                 run_script_fn=_run_subprocess,
             )
@@ -307,27 +403,30 @@ def main(argv: list[str] | None = None) -> int:
     _run_subprocess(script, ["validate", "--out-dir", str(out_path), "--split", args.split, "--run-id", run_id])
 
     if push_to_hub:
-        _run_subprocess(
-            script,
-            [
-                "upload",
-                "--out-dir", str(out_path),
-                "--split", args.split,
-                "--run-id", run_id,
-                "--repo-id", args.hf_dataset,
-                "--token", hf_token,
-                "--delete-patterns", f"{args.split}-append-*.parquet",
-            ],
-        )
-        _run_subprocess(
-            script,
-            [
-                "update-card",
-                "--repo-id", args.hf_dataset,
-                "--set", f"{args.split}={args.n_images}",
-                "--token", hf_token,
-            ],
-        )
+        upload_args = [
+            "upload",
+            "--out-dir", str(out_path),
+            "--split", args.split,
+            "--run-id", run_id,
+            "--repo-id", args.hf_dataset,
+            "--token", hf_token,
+        ]
+        for pat in effective_deletes:
+            upload_args.extend(["--delete-patterns", pat])
+        _run_subprocess(script, upload_args)
+
+        if update_card:
+            is_full_replace = override_previous and override_scope == "split" and not explicit_deletes
+            card_flag = "--set" if is_full_replace else "--add"
+            _run_subprocess(
+                script,
+                [
+                    "update-card",
+                    "--repo-id", args.hf_dataset,
+                    card_flag, f"{args.split}={args.n_images}",
+                    "--token", hf_token,
+                ],
+            )
     return 0
 
 

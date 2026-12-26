@@ -5,6 +5,7 @@ Three modules extend the base renderer with challenging manga and webtoon OCR la
 - `manga_ocr_dev/synthetic_data_generator/edgecases.py` — attached voicing marks, geometric warps, non-round bubbles, print/scan artifacts, targeted Japanese builders, and the sharded HF Parquet runner (`run_edgecase_pipeline`).
 - `manga_ocr_dev/synthetic_data_generator/edgecases_extra.py` — bouten emphasis marks, split bubbles, ink-weight stress, narration bars, webtoon pastel + chroma bleed, steep rotation, mixed vertical scripts, back-page bleed-through, hard negatives (`transcription == ""`), and anthology OCR crops.
 - `manga_ocr_dev/synthetic_data_generator/edgecases_ko.py` — Korean manhwa/webtoon edge-case split (`korean_edgecases`): vertical condensed brush Hangul SFX (spiky shout bubbles and white halos), monochrome/duotone color-wash tinted panels, irregular shout bursts, steeply tilted SFX, floating handwritten SFX, vertical Korean dialogue, pastel webtoon chroma bleed, and hard scan warps.
+- `manga_ocr_dev/synthetic_data_generator/realistic.py` — realistic multilingual split (`realistic`): combines `ja`, `ja` with `<ruby>` furigana, `zh`, `ko`, and `en` in one split with tight detector-style crops, sparse handwritten asides, soft outer glow halos, hollow and gray-fill+outline lettering, expressive punctuation/symbols, border slivers, subpixel chroma fringing, WebP/JPEG recompression, and authentic low-resolution crops.
 
 ## Running edge-case splits
 
@@ -22,6 +23,14 @@ python tools/run_ci_split.py --split korean_edgecases --language ko --edgecase-m
 # Japanese furigana (<ruby>base<rt>reading</rt></ruby> labels)
 python tools/run_ci_split.py --split japanese_furigana --language ja --edgecase-mode furigana_all --n-images 50000
 
+# Realistic multilingual split (ja, ja furigana, zh, ko, en + low-res crops)
+python tools/run_ci_split.py --split realistic --language multi --edgecase-mode realistic_all --n-images 100000
+
+# Override a specific run or delete specific parquet globs atomically
+python tools/run_ci_split.py --split realistic --language multi --n-images 20000 \
+  --override-mode run --run-id my-run-id \
+  --delete-patterns "realistic-append-oldrun-*.parquet"
+
 # Targeted Korean mode
 python tools/run_ci_split.py --split korean_edgecases --language ko --edgecase-mode ko_color_wash --n-images 10000
 ```
@@ -30,9 +39,17 @@ python tools/run_ci_split.py --split korean_edgecases --language ko --edgecase-m
 
 Dispatch `.github/workflows/regenerate-hf-splits.yml` from the Actions tab with the `HF_TOKEN` repository secret configured. Inputs:
 
-- `splits` — `auto` (detect from git diff via `tools/detect_affected_splits.py`), `all`, or a comma-separated list (e.g. `korean_edgecases,japanese_edgecases`).
+- `splits` — `auto` (detect from git diff via `tools/detect_affected_splits.py`), `all`, or a comma-separated list (e.g. `realistic,japanese_furigana`).
 - `dry_run` — print planned commands without generating or uploading.
+- `override_mode` — `split` (replace all shards for the split), `run` (replace shards matching `run_id_override`), or `append` (keep existing shards).
+- `run_id_override` — optional explicit run ID (pair with `override_mode=run` to overwrite a specific previous run).
+- `delete_patterns_override` — optional comma-separated parquet glob(s) under `data/` to delete atomically on upload.
 - `n_images_override` — override per-split image counts (`0` keeps defaults).
+- `rows_per_shard_override` — override shard size (`0` keeps defaults).
+- `lowres_prob` — probability of low-resolution crops in the `realistic` split (default `0.38`).
+- `seed` — RNG seed for generation.
+- `hf_dataset_override` — optional target HF dataset repo override.
+- `update_card` — update dataset `README.md` row counts after upload (default `true`).
 - `stream_bg_images` — number of AnimeText images to stream when the background cache is cold.
 - `base_ref` — git base ref used when `splits` is `auto` (default `HEAD~1`).
 
@@ -89,6 +106,23 @@ Requires the optional `furigana` extra: `pip install -e ".[furigana]"`.
 | `ko_webtoon_color` | `ko_webtoon` | Chromatic Korean webtoon text on pastel backgrounds with 4:2:0 chroma bleed |
 | `ko_hard_scan` | — | Korean vertical SFX/dialogue with moiré, fold crease, dust, and hard warps |
 
+## Realistic multilingual split (`realistic`)
+
+Implemented in `manga_ocr_dev/synthetic_data_generator/realistic.py`. Mixes `ja`, `ja` with `<ruby>` furigana, `zh`, `ko`, and `en` in one split (`DEFAULT_REALISTIC_MIX`: 45% `ja` including 8% furigana, 19% `zh`, 18% `ko`, 18% `en`). Furigana rows preserve exact `<ruby>base<rt>reading</rt></ruby>` ground truth. Roughly `lowres_prob` (default `0.38`) of crops are rendered as native small crops (`min(w, h)` down to 22px) or downscale-then-upscale blurry crops, with optional WebP/JPEG recompression, subpixel chroma fringing, and thin outer border slivers.
+
+| Mode | Aliases | What it generates |
+|---|---|---|
+| `realistic_all` | `all`, `realistic`, `mixed` | Full multilingual mix across all modes below |
+| `ja_printed_tight` | `ja_printed` | Tight stark-white, off-white, gray, or dark-box printed Japanese dialogue/narration |
+| `ja_handwritten_tight` | `ja_handwritten` | Sparse airy thin-pen handwritten dialogue & mixed-size aside columns |
+| `ja_sfx_realistic` | `ja_sfx` | Short 1–4 char SFX with hollow, gray-fill+outline, gradient+double-outline, glow, tilt, and hearts/symbols |
+| `ja_stylized_title` | `ja_stylized` | Soft outer-glow, gray-fill+outline, bold clean, and inverted-bar titles/signs |
+| `ja_furigana` | `furigana` | Tight vertical/horizontal/bubble/dark-box Japanese furigana with `<ruby>` ground truth |
+| `zh_realistic` | `zh` | Chinese (horizontal/vertical) dialogue, pastel webtoon crops, and SFX |
+| `ko_realistic` | `ko` | Korean dialogue, color-wash panels, vertical/tilted/floating SFX, and shout bursts |
+| `en_realistic` | `en` | English comic bubbles, tight captions, ALL-CAPS/mixed-case, and SFX |
+| `realistic_lowres` | `lowres` | Cross-lingual mix forced through low-resolution downscaling |
+
 ## Per-sample `override_css_params` keys
 
 Pass any of these to `Renderer.render(lines, override_css_params=...)`:
@@ -96,7 +130,7 @@ Pass any of these to `Renderer.render(lines, override_css_params=...)`:
 - **Warps:** `hard_warp` (bool), `perspective` (bool or float `0–0.42`), `perspective_mode` (`auto|keystone|tilt|trapezoid|extreme`), `warp_curve` (bool or float `0–0.28`), `warp_curve_mode` (`auto|curl_x|curl_y|barrel|pincushion|wave`), `block_rotate` (deg), `motion_blur` (bool or kernel size), `gutter_shadow` (bool or float).
 - **Bubbles & layout:** `bubble_style` (`round|shout|thought|whisper|tremble`), `bubble_alpha` (`0.45–1.0`), `dialogue_wave` (float em amplitude), `taper_end_prob` (float), `bouten` (bool), `bouten_prob` (float), `sfx_base_aspect` (`(ax, ay)` base glyph scaling).
 - **Borders & framing:** `spiky_border` (bool — hatched corner lobes kept outside `ink_box`), `frame_border` (bool), `panel_gutter` (bool), `split_bubble` (bool), `narration_bar` (`underline|double_rule`), `edge_bleed` (bool).
-- **Print/scan/color artifacts:** `hard_scan` (bool), `moire` (bool or float), `fold_crease` (bool or float), `scanner_dust` (bool or float), `photocopy` (bool), `ordered_dither` (bool), `chromatic_aberration` (bool), `ink_weight` (`bleed|thin|auto`), `backpage_bleed` (bool or float), `chroma_bleed` (bool), `color_tint` (name, `#rrggbb`, or BGR tuple), `color_tint_strength` (`0–1`), `keep_color` (bool).
+- **Print/scan/color artifacts:** `hard_scan` (bool), `moire` (bool or float), `fold_crease` (bool or float), `scanner_dust` (bool or float), `photocopy` (bool), `ordered_dither` (bool), `chromatic_aberration` (bool), `ink_weight` (`bleed|thin|auto`), `backpage_bleed` (bool or float), `chroma_bleed` (bool), `color_tint` (name, `#rrggbb`, or BGR tuple), `color_tint_strength` (`0–1`), `keep_color` (bool), `glow_blur` (float), `glow_color` (name or `#rrggbb`), `glow_alpha` (`0.05–1.0`), `glow_spread` (int), `min_output_side` (int), `allow_thin_strip` (bool).
 
 Applied transforms are recorded in `params["applied_warps"]`.
 

@@ -13,14 +13,20 @@ from tools.detect_affected_splits import (
 
 def test_korean_edgecases_only():
     splits, reasons = detect_affected_splits(["manga_ocr_dev/synthetic_data_generator/edgecases_ko.py"])
-    assert splits == ["korean_edgecases"]
+    assert splits == ["korean_edgecases", "realistic"]
     assert "korean_edgecases" in reasons
 
 
 def test_japanese_furigana_only():
     splits, reasons = detect_affected_splits(["manga_ocr_dev/synthetic_data_generator/furigana.py"])
-    assert splits == ["japanese_furigana"]
+    assert splits == ["japanese_furigana", "realistic"]
     assert "japanese_furigana" in reasons
+
+
+def test_realistic_only():
+    splits, reasons = detect_affected_splits(["manga_ocr_dev/synthetic_data_generator/realistic.py"])
+    assert splits == ["realistic"]
+    assert "realistic" in reasons
 
 
 def test_japanese_edgecases_extra_only():
@@ -57,7 +63,7 @@ def test_generator_affects_standard_splits():
 
 def test_fetch_multilingual_lines_affects_non_ja_and_ko_edgecases():
     splits, _ = detect_affected_splits(["tools/fetch_multilingual_lines.py"])
-    assert splits == ["chinese", "korean", "english", "korean_edgecases"]
+    assert splits == ["chinese", "korean", "english", "korean_edgecases", "realistic"]
 
 
 def test_non_affecting_files_return_empty():
@@ -83,9 +89,15 @@ def test_parse_override_and_matrix():
     with pytest.raises(ValueError, match="Unknown split"):
         parse_override("nonexistent")
 
-    m = build_matrix(["korean_edgecases"], n_images_override=1234)
-    assert len(m["include"]) == 1
+    m = build_matrix(["korean_edgecases", "realistic"], n_images_override=1234, rows_per_shard_override=500)
+    assert len(m["include"]) == 2
     assert m["include"][0]["split"] == "korean_edgecases"
     assert m["include"][0]["language"] == "ko"
     assert m["include"][0]["edgecase_mode"] == "ko_all"
     assert m["include"][0]["n_images"] == 1234
+    assert m["include"][0]["rows_per_shard"] == 500
+    assert m["include"][1]["split"] == "realistic"
+    assert m["include"][1]["language"] == "multi"
+    assert m["include"][1]["edgecase_mode"] == "realistic_all"
+    assert m["include"][1]["n_images"] == 1234
+    assert m["include"][1]["rows_per_shard"] == 500

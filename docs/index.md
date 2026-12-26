@@ -34,6 +34,7 @@ manga_ocr_dev/
     edgecases_extra.py         # bouten, split bubbles, ink weight, webtoon, hard negatives, anthology crops
     edgecases_ko.py            # Korean webtoon edge-case split (vertical SFX, color washes, tilted SFX)
     furigana.py                # Japanese furigana annotation and <ruby> split (japanese_furigana)
+    realistic.py               # multilingual realistic split (ja, ja furigana, zh, ko, en + low-res)
     generator.py               # multilingual SyntheticDataGenerator
     run_generate.py            # multiprocess batch driver (fire CLI)
     sfx_text.py                # procedural SFX composer (ja/ko/zh/en)
@@ -53,6 +54,7 @@ tests/
   test_edgecases_extra.py      # bouten mask, hard negatives, anthology, extra stress (18 tests)
   test_edgecases_ko.py         # Korean edge-case modes, color washes, vertical SFX, parquet output (14 tests)
   test_furigana.py             # furigana readings, ruby geometry, parquet output
+  test_realistic.py            # realistic multilingual split, glow, low-res, CI overrides
   test_detect_affected_splits.py # dataset split change detection (9 tests)
   test_multilingual.py         # lang + per-lang generation
   test_real_kana.py            # real-kana pipeline + renderer hook

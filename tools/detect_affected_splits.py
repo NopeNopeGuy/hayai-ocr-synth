@@ -31,6 +31,7 @@ ALL_SPLITS: tuple[str, ...] = (
     "japanese_edgecases",
     "japanese_furigana",
     "korean_edgecases",
+    "realistic",
 )
 
 SPLIT_CONFIGS: dict[str, dict] = {
@@ -102,6 +103,16 @@ SPLIT_CONFIGS: dict[str, dict] = {
         "crop_preset": "mixed",
         "edgecase_mode": "ko_all",
         "fonts_fetch_mode": "selected_lang_only",
+        "real_kana": "false",
+    },
+    "realistic": {
+        "split": "realistic",
+        "language": "multi",
+        "n_images": 100_000,
+        "rows_per_shard": 20_000,
+        "crop_preset": "mixed",
+        "edgecase_mode": "realistic_all",
+        "fonts_fetch_mode": "all_languages",
         "real_kana": "false",
     },
 }
@@ -209,9 +220,11 @@ def detect_affected_splits(
             continue
 
         if path == "manga_ocr_dev/synthetic_data_generator/edgecases_ko.py":
-            _add(("korean_edgecases",), path)
+            _add(("korean_edgecases", "realistic"), path)
         elif path == "manga_ocr_dev/synthetic_data_generator/furigana.py":
-            _add(("japanese_furigana",), path)
+            _add(("japanese_furigana", "realistic"), path)
+        elif path == "manga_ocr_dev/synthetic_data_generator/realistic.py":
+            _add(("realistic",), path)
         elif path == "manga_ocr_dev/synthetic_data_generator/edgecases_extra.py":
             _add(("japanese_edgecases",), path)
         elif path == "manga_ocr_dev/synthetic_data_generator/edgecases.py":
@@ -235,7 +248,7 @@ def detect_affected_splits(
             "manga_ocr_dev/synthetic_data_generator/lang.py",
             "manga_ocr_dev/synthetic_data_generator/sfx_text.py",
         ):
-            _add((*STANDARD_SPLITS, "korean_edgecases"), path)
+            _add((*STANDARD_SPLITS, "korean_edgecases", "realistic"), path)
         elif path in (
             "manga_ocr_dev/synthetic_data_generator/generator.py",
             "manga_ocr_dev/synthetic_data_generator/run_generate.py",
@@ -243,7 +256,7 @@ def detect_affected_splits(
         ) or path.startswith("manga_ocr_dev/data/"):
             _add(STANDARD_SPLITS, path)
         elif path == "tools/fetch_multilingual_lines.py":
-            _add(("chinese", "korean", "english", "korean_edgecases"), path)
+            _add(("chinese", "korean", "english", "korean_edgecases", "realistic"), path)
 
     ordered = [sp for sp in ALL_SPLITS if sp in reasons]
     return ordered, reasons
@@ -268,12 +281,19 @@ def parse_override(spec: str) -> list[str]:
     return out
 
 
-def build_matrix(splits: Sequence[str], *, n_images_override: int | None = None) -> dict:
+def build_matrix(
+    splits: Sequence[str],
+    *,
+    n_images_override: int | None = None,
+    rows_per_shard_override: int | None = None,
+) -> dict:
     include = []
     for sp in splits:
         cfg = dict(SPLIT_CONFIGS[sp])
         if n_images_override and n_images_override > 0:
             cfg["n_images"] = int(n_images_override)
+        if rows_per_shard_override and rows_per_shard_override > 0:
+            cfg["rows_per_shard"] = int(rows_per_shard_override)
         include.append(cfg)
     return {"include": include}
 
@@ -285,6 +305,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--files", nargs="*", default=None, help="explicit changed files (skips git diff)")
     parser.add_argument("--splits-override", default="auto", help="auto | all | comma-separated split names")
     parser.add_argument("--n-images-override", type=int, default=0, help="optional per-split n_images override")
+    parser.add_argument("--rows-per-shard-override", type=int, default=0, help="optional rows_per_shard override")
     parser.add_argument("--github-output", default="", help="optional $GITHUB_OUTPUT file path")
     parser.add_argument("--summary-file", default="", help="optional $GITHUB_STEP_SUMMARY markdown file")
     args = parser.parse_args(argv)
@@ -307,7 +328,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         splits, reasons = detect_affected_splits(changed, edgecases_diff=ec_diff)
 
     n_override = args.n_images_override if args.n_images_override and args.n_images_override > 0 else None
-    matrix = build_matrix(splits, n_images_override=n_override)
+    r_override = (
+        args.rows_per_shard_override
+        if args.rows_per_shard_override and args.rows_per_shard_override > 0
+        else None
+    )
+    matrix = build_matrix(splits, n_images_override=n_override, rows_per_shard_override=r_override)
     payload = {
         "dataset": HF_DATASET,
         "has_splits": bool(splits),

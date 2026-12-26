@@ -1112,7 +1112,8 @@ class Renderer:
         final_scale = min(1.0, float(max_sz) / max(1, pre_scale_h, pre_scale_w))
         h, w = img.shape[:2]
         issues = []
-        if min(h, w) < MIN_OUTPUT_SIDE:
+        min_out_side = max(12, int(params.get("min_output_side", MIN_OUTPUT_SIDE)))
+        if min(h, w) < min_out_side:
             issues.append(f"too small ({w}x{h})")
         aspect = max(h, w) / max(1, min(h, w))
         if aspect > MAX_OUTPUT_ASPECT:
@@ -1129,7 +1130,12 @@ class Renderer:
         visible_frac = float(quality.get("visible_frac", 1.0))
         if visible_frac < MIN_VISIBLE_TEXT_FRAC:
             issues.append(f"text has too little background contrast ({visible_frac:.2f})")
-        if not clean_bg and aspect > STRIP_ASPECT and (effective_font < 24.0 or visible_frac < 0.70):
+        if (
+            not clean_bg
+            and not bool(params.get("allow_thin_strip", False))
+            and aspect > STRIP_ASPECT
+            and (effective_font < 24.0 or visible_frac < 0.70)
+        ):
             issues.append(f"thin strip without clear text ({aspect:.1f}:1, {effective_font:.1f}px, {visible_frac:.2f})")
         if issues:
             raise DegenerateSampleError("degenerate synthetic crop: " + ", ".join(issues))
@@ -1189,7 +1195,14 @@ class Renderer:
                 params["color_mode"] = "solid"
             if params.get("color_mode", "solid") == "solid":
                 params.pop("text_colors", None)
-        _ensure_legible_outline(params)
+        skip_dark_outline = False
+        if bool(params.get("clean_bg", False)) and params.get("clean_bg_color") is not None:
+            _bg_c = params["clean_bg_color"]
+            if isinstance(_bg_c, (tuple, list)) and len(_bg_c) >= 3:
+                _bg_lum = 0.114 * float(_bg_c[0]) + 0.587 * float(_bg_c[1]) + 0.299 * float(_bg_c[2])
+                skip_dark_outline = _bg_lum < 100.0
+        if not skip_dark_outline:
+            _ensure_legible_outline(params)
 
         sfx = bool(params.get("sfx", False))
         font_size = int(params.get("font_size", 48))
@@ -1209,7 +1222,15 @@ class Renderer:
 
         irregular = bool(params.get("irregular", False)) and not sfx
         dialogue_wave = float(params.get("dialogue_wave", 0.0) or 0.0)
+        glow_blur = float(params.get("glow_blur", 0.0) or 0.0)
+        glow_spread = (
+            int(params["glow_spread"])
+            if params.get("glow_spread") is not None
+            else (max(1, round(glow_blur * 0.45)) if glow_blur > 0.0 else 0)
+        )
         pad = max(stroke_size, 3 * shadow_size, 2 if params.get("hollow") else 0, 0) + MIN_PAD
+        if glow_blur > 0.0:
+            pad += math.ceil(glow_blur * 2.2 + glow_spread)
         if dialogue_wave > 1e-4:
             pad += math.ceil(abs(dialogue_wave) * font_size * 1.4)
         if bool(params.get("bouten", False)):
@@ -1440,6 +1461,26 @@ class Renderer:
             arr = np.array(main_layer)
             arr[:, :, 3] = (arr[:, :, 3].astype(np.float32) * faint_k).astype(np.uint8)
             main_layer = Image.fromarray(arr)
+
+        # Optional soft outer Gaussian glow/halo (strictly outside ink_mask and GT).
+        if glow_blur > 0.0:
+            glow_alpha_scale = float(np.clip(params.get("glow_alpha", 0.85), 0.05, 1.0))
+            default_glow = "white" if _needs_dark_outline(text_rgba) else "black"
+            glow_rgba = _normalize_color(params.get("glow_color", default_glow), default_glow)
+            g_src = np.array(main_layer.getchannel("A"), dtype=np.uint8)
+            if glow_spread > 0:
+                k_sz = glow_spread * 2 + 1
+                kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz))
+                g_src = cv2.dilate(g_src, kernel)
+            g_blur = cv2.GaussianBlur(g_src.astype(np.float32), (0, 0), sigmaX=glow_blur, sigmaY=glow_blur)
+            g_a = np.clip(g_blur * glow_alpha_scale, 0, 255).astype(np.uint8)
+            g_arr = np.empty((height, width, 4), dtype=np.uint8)
+            g_arr[:, :, 0] = glow_rgba[0]
+            g_arr[:, :, 1] = glow_rgba[1]
+            g_arr[:, :, 2] = glow_rgba[2]
+            g_arr[:, :, 3] = g_a
+            base = Image.alpha_composite(base, Image.fromarray(g_arr, mode="RGBA"))
+
         base = Image.alpha_composite(base, main_layer)
 
         # Non-glyph emphasis marks (bouten / 傍点) go strictly onto `base` (never `ink_mask` or GT).
@@ -1481,6 +1522,13 @@ class Renderer:
             a = ink.getchannel("A").point(lambda v: 255 if v > SFX_INK_ALPHA_THRESHOLD else 0)
             bbox = a.getbbox()
             if bbox is not None:
+                if glow_blur > 0.0:
+                    gpad = math.ceil(glow_blur * 1.8 + glow_spread)
+                    bx0 = max(0, bbox[0] - gpad)
+                    by0 = max(0, bbox[1] - gpad)
+                    bx1 = min(base.width, bbox[2] + gpad)
+                    by1 = min(base.height, bbox[3] + gpad)
+                    bbox = (bx0, by0, bx1, by1)
                 base = base.crop(bbox)
                 ink = ink.crop(bbox)
 

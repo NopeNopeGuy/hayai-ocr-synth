@@ -73,6 +73,7 @@ SPLITS = (
     "korean_edgecases",
     "english",
     "english_sfx",
+    "realistic",
 )
 PRESETS = (
     "auto",
@@ -98,6 +99,7 @@ AUTO_PRESET = {
     "korean_edgecases": "sfx",
     "english": "dialogue",
     "english_sfx": "sfx",
+    "realistic": "mixed",
 }
 _ENGINE = None
 
@@ -1145,7 +1147,18 @@ def cmd_upload(args: argparse.Namespace) -> int:
     files = _shard_files(args)
     validate_shards(files)
     api = HfApi(token=_token(args.token))
-    delete_patterns = getattr(args, "delete_patterns", None) or None
+    raw_delete = getattr(args, "delete_patterns", None) or None
+    delete_patterns = None
+    if raw_delete:
+        delete_patterns = []
+        for entry in raw_delete:
+            for part in str(entry).split(","):
+                clean = part.strip().replace("\\", "/").lstrip("/")
+                if clean.startswith("data/"):
+                    clean = clean[5:]
+                if clean and clean not in delete_patterns:
+                    delete_patterns.append(clean)
+        delete_patterns = delete_patterns or None
     if delete_patterns:
         new_files = list(files)
     else:

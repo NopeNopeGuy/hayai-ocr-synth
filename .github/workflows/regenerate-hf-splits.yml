@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       splits:
-        description: "Splits to regenerate ('auto', 'all', or comma-separated e.g. 'korean_edgecases,japanese_edgecases')"
+        description: "Splits to regenerate ('auto', 'all', or comma-separated e.g. 'realistic,japanese_furigana')"
         required: false
         default: "auto"
         type: string
@@ -13,11 +13,55 @@ on:
         required: false
         default: false
         type: boolean
+      override_mode:
+        description: "How to handle existing parquet files: split (replace split), run (replace --run-id), or append"
+        required: false
+        default: "split"
+        type: choice
+        options:
+          - split
+          - run
+          - append
+      run_id_override:
+        description: "Optional explicit run_id (use with override_mode=run to overwrite a specific previous run)"
+        required: false
+        default: ""
+        type: string
+      delete_patterns_override:
+        description: "Optional comma-separated parquet glob(s) under data/ to delete atomically (e.g. 'realistic-append-OLD-*.parquet')"
+        required: false
+        default: ""
+        type: string
       n_images_override:
         description: "Optional override for n_images per split (0 keeps defaults)"
         required: false
         default: "0"
         type: string
+      rows_per_shard_override:
+        description: "Optional override for rows_per_shard (0 keeps defaults)"
+        required: false
+        default: "0"
+        type: string
+      seed:
+        description: "RNG seed for generation"
+        required: false
+        default: "0"
+        type: string
+      lowres_prob:
+        description: "Probability of low-resolution crops in the realistic split (0.0-1.0)"
+        required: false
+        default: "0.38"
+        type: string
+      hf_dataset_override:
+        description: "Optional target HF dataset repo (empty uses default)"
+        required: false
+        default: ""
+        type: string
+      update_card:
+        description: "Update dataset README.md row counts after upload"
+        required: false
+        default: true
+        type: boolean
       stream_bg_images:
         description: "Number of AnimeText images to stream for background crops when cache is cold"
         required: false
@@ -62,12 +106,14 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
           SPLITS_OVERRIDE: ${{ inputs.splits || 'auto' }}
           N_IMAGES_OVERRIDE: ${{ inputs.n_images_override || '0' }}
+          ROWS_PER_SHARD_OVERRIDE: ${{ inputs.rows_per_shard_override || '0' }}
         run: |
           python tools/detect_affected_splits.py \
             --base "$BASE_REF" \
             --head "$HEAD_SHA" \
             --splits-override "$SPLITS_OVERRIDE" \
             --n-images-override "$N_IMAGES_OVERRIDE" \
+            --rows-per-shard-override "$ROWS_PER_SHARD_OVERRIDE" \
             --github-output "$GITHUB_OUTPUT" \
             --summary-file "$GITHUB_STEP_SUMMARY"
 
@@ -124,8 +170,14 @@ jobs:
           ROWS_PER_SHARD: ${{ matrix.rows_per_shard }}
           CROP_PRESET: ${{ matrix.crop_preset }}
           EDGECASE_MODE: ${{ matrix.edgecase_mode }}
+          OVERRIDE_MODE: ${{ inputs.override_mode || 'split' }}
+          RUN_ID_OVERRIDE: ${{ inputs.run_id_override || '' }}
+          DELETE_PATTERNS_OVERRIDE: ${{ inputs.delete_patterns_override || '' }}
+          SEED: ${{ inputs.seed || '0' }}
+          LOWRES_PROB: ${{ inputs.lowres_prob || '0.38' }}
+          UPDATE_CARD: ${{ inputs.update_card }}
           STREAM_BG_IMAGES: ${{ inputs.stream_bg_images || '200' }}
-          HF_DATASET: JustANormalTinkerer/hayai-synth-multilingual
+          HF_DATASET: ${{ inputs.hf_dataset_override || 'JustANormalTinkerer/hayai-synth-multilingual' }}
         run: |
           CMD=(
             python tools/run_ci_split.py
@@ -135,10 +187,22 @@ jobs:
             --crop-preset "$CROP_PRESET"
             --n-images "$N_IMAGES"
             --rows-per-shard "$ROWS_PER_SHARD"
+            --override-mode "$OVERRIDE_MODE"
+            --seed "$SEED"
+            --lowres-prob "$LOWRES_PROB"
             --stream-bg-images "$STREAM_BG_IMAGES"
           )
           if [ -n "$EDGECASE_MODE" ]; then
             CMD+=(--edgecase-mode "$EDGECASE_MODE")
+          fi
+          if [ -n "$RUN_ID_OVERRIDE" ]; then
+            CMD+=(--run-id "$RUN_ID_OVERRIDE")
+          fi
+          if [ -n "$DELETE_PATTERNS_OVERRIDE" ]; then
+            CMD+=(--delete-patterns "$DELETE_PATTERNS_OVERRIDE")
+          fi
+          if [ "$UPDATE_CARD" = "false" ]; then
+            CMD+=(--skip-card-update)
           fi
 
           if [ "$DRY_RUN" = "true" ]; then
@@ -153,4 +217,4 @@ jobs:
           fi
 
           "${CMD[@]}"
-          echo "- Regenerated \`$SPLIT\` on \`$HF_DATASET\` ($N_IMAGES rows)." >> "$GITHUB_STEP_SUMMARY"
+          echo "- Regenerated \`$SPLIT\` on \`$HF_DATASET\` ($N_IMAGES rows, override_mode=\`$OVERRIDE_MODE\`)." >> "$GITHUB_STEP_SUMMARY"

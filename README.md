@@ -19,6 +19,7 @@ Renders speech bubbles, hand lettering, SFX, dense multi-column edge cases, Kore
   - Japanese dense 8–16 column vertical blocks with vowel/exclamation elongation, attached voicing marks, furigana, and hatched spiky corner borders.
   - Japanese furigana split (`japanese_furigana`): real Japanese readings annotated via `fugashi` + `unidic-lite` (or `pykakasi` fallback), collision-free ruby placement in vertical/horizontal bubbles and clean narration, and ground truth wrapped in `<ruby>base<rt>reading</rt></ruby>`.
   - Korean manhwa/webtoon edge cases (`korean_edgecases`): tall condensed vertical Hangul SFX inside spiky bubbles or thick white halos, red/pink/colored duotone washes, tilted floating SFX, and vertical Korean dialogue.
+  - Realistic multilingual split (`realistic`): combines `ja` (including `<ruby>` furigana crops), `zh`, `ko`, and `en` with tight asymmetric framing, sparse handwritten asides, soft outer glow halos, hollow/gray-fill+outline lettering, expressive symbols/punctuation, border slivers, subpixel chroma fringing, WebP/JPEG recompression, and authentic low-resolution crops.
   - 4-corner perspective warps (`keystone`, `tilt`, `trapezoid`, `extreme`), curved remaps (`curl_x`, `curl_y`, `barrel`, `pincushion`, `wave`), centered rotation, gutter shadows, and motion blur.
   - Print/scan artifacts: moiré, fold creases, scanner dust/scratches, Bayer dithering, photocopy crush, chromatic aberration, 4:2:0 chroma bleed, wet-ink bleed / thin dropout, abstract back-page bleed-through, non-glyph bouten (`傍点`), split bubbles, and narration rules.
   - Hard negatives (`transcription == ""`): barcodes, QR codes, empty bubbles, screentone/hair, dotted leader grids, panel gutter noise, and blank starbursts.
@@ -63,6 +64,7 @@ Regenerate splits in `JustANormalTinkerer/hayai-synth-multilingual` directly via
 python tools/run_ci_split.py --split korean_edgecases --language ko --edgecase-mode ko_all --n-images 50000
 python tools/run_ci_split.py --split japanese_edgecases --language ja --edgecase-mode all --n-images 100000
 python tools/run_ci_split.py --split japanese_furigana --language ja --edgecase-mode furigana_all --n-images 50000
+python tools/run_ci_split.py --split realistic --language multi --edgecase-mode realistic_all --n-images 100000
 ```
 
 See [`docs/edgecases.md`](docs/edgecases.md) for all edge-case modes and per-sample parameters.
