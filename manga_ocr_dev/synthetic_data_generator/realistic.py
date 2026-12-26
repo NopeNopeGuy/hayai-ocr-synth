@@ -765,6 +765,7 @@ def build_ja_furigana_realistic_sample(
     params["min_output_side"] = 20
     params["min_effective_font"] = 10.0
     params["allow_thin_strip"] = True
+    params["real_kana"] = False
     return lines, params
 
 
@@ -935,6 +936,7 @@ def build_ko_realistic_sample(
     params["min_output_side"] = 20
     params["min_effective_font"] = 10.0
     params["allow_thin_strip"] = True
+    params["real_kana"] = False
     return lines, params
 
 
