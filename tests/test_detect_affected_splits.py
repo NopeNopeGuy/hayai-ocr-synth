@@ -53,7 +53,7 @@ def test_renderer_affects_all_splits():
 
 def test_real_kana_affects_japanese_only():
     splits, _ = detect_affected_splits(["manga_ocr_dev/real_kana/bank.py"])
-    assert splits == ["japanese", "japanese_edgecases"]
+    assert splits == ["japanese", "japanese_edgecases", "realistic"]
 
 
 def test_generator_affects_standard_splits():

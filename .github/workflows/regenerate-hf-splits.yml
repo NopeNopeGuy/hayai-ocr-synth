@@ -52,6 +52,35 @@ on:
         required: false
         default: "0.38"
         type: string
+      real_kana:
+        description: "Real handwritten-kana bank mode (Kuzushiji + char-shape + ETL9G when available)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - "true"
+          - "false"
+      kuzushiji_per_label:
+        description: "Glyphs per kana label per source when building the Kuzushiji/char-shape/ETL9G bank"
+        required: false
+        default: "200"
+        type: string
+      fetch_kuzushiji_kanji:
+        description: "Fetch and cache Kuzushiji-Kanji tar (~310 MB)"
+        required: false
+        default: true
+        type: boolean
+      fetch_charshape:
+        description: "Fetch CODH char-shape full dataset (katakana + hentaigana, ~7.3 GB; skipped if disk < 9 GiB)"
+        required: false
+        default: true
+        type: boolean
+      etl9g_zip_url:
+        description: "Optional ETL9G archive URL (falls back to ETL9G_ZIP_URL secret/env when empty)"
+        required: false
+        default: ""
+        type: string
       hf_dataset_override:
         description: "Optional target HF dataset repo (empty uses default)"
         required: false
@@ -160,9 +189,21 @@ jobs:
           path: .ci_synth_cache/animetext_bg
           key: animetext-bg-${{ inputs.stream_bg_images || '200' }}-v1
 
+      - name: Cache Kuzushiji, char-shape, and ETL9G real-kana bank
+        if: inputs.dry_run != true && inputs.real_kana != 'false' && (matrix.language == 'ja' || matrix.language == 'multi')
+        uses: actions/cache@v4
+        with:
+          path: |
+            .ci_synth_cache/kuzushiji
+            .ci_synth_cache/real_kana_kuzushiji
+          key: real-kana-v1-p${{ inputs.kuzushiji_per_label || '200' }}-k${{ inputs.fetch_kuzushiji_kanji }}-c${{ inputs.fetch_charshape }}
+          restore-keys: |
+            real-kana-v1-
+
       - name: Regenerate split directly on runner
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          ETL9G_ZIP_URL: ${{ inputs.etl9g_zip_url || secrets.ETL9G_ZIP_URL }}
           DRY_RUN: ${{ inputs.dry_run || false }}
           SPLIT: ${{ matrix.split }}
           LANGUAGE: ${{ matrix.language }}
@@ -175,6 +216,10 @@ jobs:
           DELETE_PATTERNS_OVERRIDE: ${{ inputs.delete_patterns_override || '' }}
           SEED: ${{ inputs.seed || '0' }}
           LOWRES_PROB: ${{ inputs.lowres_prob || '0.38' }}
+          REAL_KANA: ${{ inputs.real_kana || 'auto' }}
+          KUZUSHIJI_PER_LABEL: ${{ inputs.kuzushiji_per_label || '200' }}
+          FETCH_KUZUSHIJI_KANJI: ${{ inputs.fetch_kuzushiji_kanji }}
+          FETCH_CHARSHAPE: ${{ inputs.fetch_charshape }}
           UPDATE_CARD: ${{ inputs.update_card }}
           STREAM_BG_IMAGES: ${{ inputs.stream_bg_images || '200' }}
           HF_DATASET: ${{ inputs.hf_dataset_override || 'JustANormalTinkerer/hayai-synth-multilingual' }}
@@ -190,8 +235,19 @@ jobs:
             --override-mode "$OVERRIDE_MODE"
             --seed "$SEED"
             --lowres-prob "$LOWRES_PROB"
+            --real-kana "$REAL_KANA"
+            --kuzushiji-per-label "$KUZUSHIJI_PER_LABEL"
             --stream-bg-images "$STREAM_BG_IMAGES"
           )
+          if [ "$FETCH_KUZUSHIJI_KANJI" = "false" ]; then
+            CMD+=(--no-fetch-kuzushiji-kanji)
+          fi
+          if [ "$FETCH_CHARSHAPE" = "false" ]; then
+            CMD+=(--no-fetch-charshape)
+          fi
+          if [ -n "$ETL9G_ZIP_URL" ]; then
+            CMD+=(--etl9g-zip-url "$ETL9G_ZIP_URL")
+          fi
           if [ -n "$EDGECASE_MODE" ]; then
             CMD+=(--edgecase-mode "$EDGECASE_MODE")
           fi

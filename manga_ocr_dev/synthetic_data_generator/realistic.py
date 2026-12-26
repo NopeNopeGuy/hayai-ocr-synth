@@ -1170,7 +1170,11 @@ def _real_worker_init(cfg: dict) -> None:
 
     bg_df = get_background_df(Path(cfg["bg_dir"]))
     _REAL_WORKER_STATE["cfg"] = cfg
-    _REAL_WORKER_STATE["renderer"] = Renderer(background_df=bg_df)
+    _REAL_WORKER_STATE["renderer"] = Renderer(
+        background_df=bg_df,
+        kana_bank=cfg.get("kana_bank"),
+        real_kana=bool(cfg.get("real_kana", False)),
+    )
     _REAL_WORKER_STATE["rng"] = np.random.default_rng(int(cfg["seed"]) + (os.getpid() % 100_000) * 1009)
 
 
@@ -1243,7 +1247,30 @@ def _real_generate_one(task: tuple[int, str]) -> dict | None:
                 )
                 lang, join_str, source = "en", " ", "realistic_en"
 
+            use_rk = False
+            if cfg.get("real_kana", False) and lang == "ja":
+                rk_base = float(cfg.get("real_kana_prob", 0.45))
+                if kind == "ja_handwritten_tight":
+                    use_rk = _rng_bool(rng, min(1.0, rk_base * 1.65))
+                elif kind == "ja_sfx_realistic":
+                    use_rk = _rng_bool(rng, min(1.0, rk_base * 1.2))
+                    if use_rk:
+                        params["real_kana_sfx"] = True
+                elif kind == "ja_stylized_title":
+                    use_rk = _rng_bool(rng, rk_base * 0.45)
+                elif kind == "ja_printed_tight":
+                    use_rk = _rng_bool(rng, rk_base * 0.25)
+                # Keep tiny ruby bases/readings font-rendered in ja_furigana for legibility.
+                params["real_kana"] = use_rk
+                if use_rk:
+                    params["real_kana_seed"] = _rng_int(rng, 0, 2**31 - 1)
+            else:
+                params["real_kana"] = False
+
             img, out_params = renderer.render(lines, override_css_params=params)
+            rk_attached = int((out_params.get("real_kana_stats") or {}).get("attached", 0))
+            if rk_attached > 0:
+                source = f"{source}_realkana"
             img = apply_realistic_postprocess_bgr(
                 img,
                 rng,
@@ -1296,6 +1323,9 @@ def run_realistic_pipeline(
     seed: int = 0,
     jpeg_quality: int = 92,
     lowres_prob: float = 0.38,
+    kana_bank: str | Path | None = None,
+    real_kana: bool = False,
+    real_kana_prob: float = 0.45,
     lines_path: str = "",
     resume: bool = False,
     override_previous: bool = True,
@@ -1337,7 +1367,8 @@ def run_realistic_pipeline(
 
     print(
         f"Realistic pipeline: mode={mode}, split={split}, n_images={n_images:,}, "
-        f"workers={workers}, lowres_prob={lowres_prob:.2f}, "
+        f"workers={workers}, lowres_prob={lowres_prob:.2f}, real_kana={bool(real_kana)} "
+        f"(bank={kana_bank or 'auto/none'}, p={real_kana_prob:.2f}), "
         f"corpora(ja_blk={len(ja_blocks):,}, zh={len(zh_lines):,}, ko={len(ko_lines):,}, en={len(en_lines):,}), "
         f"fonts(ja={len(fonts['ja']['all'])}, zh={len(fonts['zh']['all'])}, ko={len(fonts['ko']['all'])}, en={len(fonts['en']['all'])})"
     )
@@ -1353,6 +1384,9 @@ def run_realistic_pipeline(
         "seed": seed,
         "jpeg_quality": jpeg_quality,
         "lowres_prob": float(lowres_prob),
+        "kana_bank": str(kana_bank) if kana_bank else None,
+        "real_kana": bool(real_kana),
+        "real_kana_prob": float(real_kana_prob),
         "run_id": run_id,
         "split": split,
     }

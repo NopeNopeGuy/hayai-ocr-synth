@@ -2763,7 +2763,11 @@ def _worker_init(cfg: dict) -> None:
 
     bg_df = get_background_df(Path(cfg["bg_dir"]))
     _WORKER_STATE["cfg"] = cfg
-    _WORKER_STATE["renderer"] = Renderer(background_df=bg_df)
+    _WORKER_STATE["renderer"] = Renderer(
+        background_df=bg_df,
+        kana_bank=cfg.get("kana_bank"),
+        real_kana=bool(cfg.get("real_kana", False)),
+    )
     _WORKER_STATE["normalizer"] = import_repo_normalizer()
     _WORKER_STATE["rng"] = np.random.default_rng(int(cfg["seed"]) + (os.getpid() % 100_000) * 1009)
 
@@ -2951,7 +2955,19 @@ def _generate_one(task: tuple[int, str]) -> dict | None:
                 )
                 source = "edgecase_dakuten"
 
+            use_rk = False
+            if cfg.get("real_kana", False) and kind in ("dakuten", "short", "whisper", "shout", "steep_rotate"):
+                use_rk = bool(rng.random() < float(cfg.get("real_kana_prob", 0.35)))
+                params["real_kana"] = use_rk
+                if use_rk:
+                    params["real_kana_sfx"] = bool(params.get("sfx", False))
+                    params["real_kana_seed"] = int(rng.integers(0, 2**31 - 1))
+            else:
+                params["real_kana"] = False
+
             img, out_params = renderer.render(lines, override_css_params=params)
+            if int((out_params.get("real_kana_stats") or {}).get("attached", 0)) > 0:
+                source = f"{source}_realkana"
             ok, enc = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(cfg["jpeg_quality"])])
             if not ok:
                 continue
@@ -3044,6 +3060,9 @@ def run_edgecase_pipeline(
     workers: int,
     seed: int,
     jpeg_quality: int,
+    kana_bank: str | Path | None = None,
+    real_kana: bool = False,
+    real_kana_prob: float = 0.35,
     lines_path: str,
     resume: bool,
     override_previous: bool,
@@ -3187,6 +3206,9 @@ def run_edgecase_pipeline(
         "expressive_fonts": expr_fonts,
         "seed": seed,
         "jpeg_quality": jpeg_quality,
+        "kana_bank": str(kana_bank) if kana_bank else None,
+        "real_kana": bool(real_kana),
+        "real_kana_prob": float(real_kana_prob),
         "dakuten_char": resolved_dakuten,
         "join_str": join_str,
         "apply_normalize": apply_repo_normalize,

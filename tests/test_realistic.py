@@ -32,7 +32,7 @@ from manga_ocr_dev.synthetic_data_generator.realistic import (
 from manga_ocr_dev.synthetic_data_generator.renderer import Renderer
 from manga_ocr_dev.synthetic_data_generator.utils import is_drawable
 from tools.run_ci_split import _normalize_delete_patterns as ci_norm_dp
-from tools.run_ci_split import _resolve_override_settings
+from tools.run_ci_split import _resolve_override_settings, _resolve_real_kana_bank
 
 FONT_CJK = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"
 HAS_FONT = os.path.exists(FONT_CJK)
@@ -258,3 +258,100 @@ def test_run_realistic_pipeline_writes_multilingual_parquet(tmp_path: Path, monk
     langs = {r["language"] for r in rows}
     assert langs == {"ja", "zh", "ko", "en"}
     assert any(has_ruby_tags(r["transcription"]) for r in rows if r["language"] == "ja")
+
+
+def test_resolve_real_kana_bank_respects_mode_and_override(tmp_path: Path):
+    assert (
+        _resolve_real_kana_bank(
+            language="ko",
+            real_kana_mode="auto",
+            cache_root=tmp_path,
+            kana_bank_override="",
+            kuzushiji_per_label=10,
+            fetch_kuzushiji_kanji=False,
+            fetch_charshape=False,
+            etl9g_zip_url="",
+        )
+        is None
+    )
+    assert (
+        _resolve_real_kana_bank(
+            language="multi",
+            real_kana_mode="false",
+            cache_root=tmp_path,
+            kana_bank_override="",
+            kuzushiji_per_label=10,
+            fetch_kuzushiji_kanji=False,
+            fetch_charshape=False,
+            etl9g_zip_url="",
+        )
+        is None
+    )
+    custom_bank = tmp_path / "my_bank"
+    custom_bank.mkdir()
+    assert (
+        _resolve_real_kana_bank(
+            language="multi",
+            real_kana_mode="auto",
+            cache_root=tmp_path,
+            kana_bank_override=str(custom_bank),
+            kuzushiji_per_label=10,
+            fetch_kuzushiji_kanji=False,
+            fetch_charshape=False,
+            etl9g_zip_url="",
+        )
+        == custom_bank.resolve()
+    )
+
+
+@pytest.mark.skipif(
+    not (HAS_FONT and (Path(__file__).resolve().parents[1] / "assets" / "handwriting" / "kana_bank.npz").is_file()),
+    reason="NotoSansCJK or local kana_bank.npz not available",
+)
+def test_realistic_pipeline_attaches_real_kana_bank(tmp_path: Path, monkeypatch):
+    fonts_dir = tmp_path / "fonts"
+    fonts_dir.mkdir()
+    os.symlink(FONT_CJK, fonts_dir / "NotoSansCJK-Regular.ttc")
+
+    bg_dir = tmp_path / "bg"
+    bg_dir.mkdir()
+    bg_path = bg_dir / "bg_0_0_240_240.jpg"
+    cv2.imwrite(str(bg_path), np.full((240, 240, 3), 235, dtype=np.uint8))
+    pd.DataFrame([{"path": str(bg_path), "h": 240, "w": 240, "ratio": 1.0}]).to_csv(bg_dir / "manifest.csv", index=False)
+
+    monkeypatch.setattr(
+        "manga_ocr_dev.synthetic_data_generator.realistic.load_ja_corpora",
+        lambda *a, **k: (JA_BLOCKS, [], [], []),
+    )
+    monkeypatch.setattr(
+        "manga_ocr_dev.synthetic_data_generator.realistic._load_simple_lang_corpus",
+        lambda _c, lang, **k: {"zh": ZH_LINES, "ko": KO_LINES, "en": EN_LINES}[lang],
+    )
+    repo_root = Path(__file__).resolve().parents[1]
+    out_dir = tmp_path / "out_rk"
+    res = run_realistic_pipeline(
+        edgecase_mode="ja_handwritten_tight",
+        repo_dir=repo_root,
+        resolved_fonts_root=fonts_dir,
+        resolved_bg_dir=bg_dir,
+        cache_lines_dir=tmp_path / "lines",
+        out_path=out_dir,
+        hf_dataset="local/test",
+        hf_token=None,
+        split="realistic",
+        run_id="rktest",
+        n_images=12,
+        rows_per_shard=12,
+        workers=1,
+        seed=5,
+        lowres_prob=0.25,
+        kana_bank=repo_root / "assets" / "handwriting",
+        real_kana=True,
+        real_kana_prob=1.0,
+        skip_preview=True,
+        push_to_hub=False,
+        update_card=False,
+    )
+    assert res["total_rows"] == 12
+    rows = pq.read_table(out_dir / "data" / "realistic-append-rktest-00000.parquet").to_pylist()
+    assert any("_realkana" in r["source"] for r in rows)

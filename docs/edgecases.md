@@ -47,6 +47,10 @@ Dispatch `.github/workflows/regenerate-hf-splits.yml` from the Actions tab with 
 - `n_images_override` — override per-split image counts (`0` keeps defaults).
 - `rows_per_shard_override` — override shard size (`0` keeps defaults).
 - `lowres_prob` — probability of low-resolution crops in the `realistic` split (default `0.38`).
+- `real_kana` — real handwritten-kana bank mode (`auto`, `true`, `false`; default `auto`). Uses Kuzushiji-49, Kuzushiji-Kanji, CODH char-shape (katakana + hentaigana, skipped automatically if runner disk `< 9 GiB`), and ETL9G when cached or `etl9g_zip_url` / `ETL9G_ZIP_URL` is configured.
+- `kuzushiji_per_label` — glyphs per kana label per source when building the bank (default `200`).
+- `fetch_kuzushiji_kanji` / `fetch_charshape` — toggles for the Kuzushiji-Kanji tar and char-shape archive.
+- `etl9g_zip_url` — optional ETL9G archive URL (falls back to `ETL9G_ZIP_URL` secret/env when empty).
 - `seed` — RNG seed for generation.
 - `hf_dataset_override` — optional target HF dataset repo override.
 - `update_card` — update dataset `README.md` row counts after upload (default `true`).

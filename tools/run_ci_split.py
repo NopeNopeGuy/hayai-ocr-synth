@@ -144,6 +144,127 @@ def _run_subprocess(script_path: Path, args: list[str]) -> None:
         raise RuntimeError(f"Command failed with exit code {res.returncode}: {cmd}")
 
 
+def _resolve_real_kana_bank(
+    *,
+    language: str,
+    real_kana_mode: str,
+    cache_root: Path,
+    kana_bank_override: str,
+    kuzushiji_per_label: int,
+    fetch_kuzushiji_kanji: bool,
+    fetch_charshape: bool,
+    etl9g_zip_url: str,
+) -> Path | None:
+    """Resolve or build the Kuzushiji / char-shape / ETL9G real-kana bank for CI runs."""
+    mode = (real_kana_mode or "auto").strip().lower()
+    if mode == "false":
+        return None
+    if language not in ("ja", "multi"):
+        return None
+
+    if kana_bank_override:
+        cand = Path(kana_bank_override).expanduser().resolve()
+        if cand.is_dir():
+            print(f"Using explicit real-kana bank override: {cand}")
+            return cand
+        print(f"WARNING: --kana-bank={cand} does not exist; falling back to Kuzushiji cache.")
+
+    # Reuse the repository-local bank (e.g. assets/handwriting/kana_bank.npz) if present.
+    repo_bank = REPO_ROOT / "assets" / "handwriting"
+    if (
+        (repo_bank / "kana_bank.npz").is_file()
+        or (repo_bank / "glyphs.npz").is_file()
+        or (repo_bank / "manifest.jsonl").is_file()
+    ):
+        print(f"Using repository-local real-kana bank: {repo_bank}")
+        return repo_bank.resolve()
+
+    import shutil
+
+    from manga_ocr_dev.real_kana.kuzushiji import (
+        bank_is_current,
+        build_kuzushiji_bank,
+        ensure_charshape,
+        ensure_etl9g_dir,
+        ensure_kuzushiji_datasets,
+    )
+
+    kuzu_cache = cache_root / "kuzushiji"
+    bank_dest = cache_root / "real_kana_kuzushiji"
+    kuzu_cache.mkdir(parents=True, exist_ok=True)
+
+    try:
+        print(f"Fetching/verifying Kuzushiji-49 (+ kanji={fetch_kuzushiji_kanji}) in {kuzu_cache}...")
+        ensure_kuzushiji_datasets(kuzu_cache, include_test=True, include_kanji=fetch_kuzushiji_kanji)
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARNING: Kuzushiji dataset fetch failed ({exc}); continuing with fonts only.")
+        return None
+
+    use_charshape = bool(fetch_charshape)
+    if use_charshape:
+        cs_zip = kuzu_cache / "charshape-full.zip"
+        if not cs_zip.is_file():
+            try:
+                free_gb = shutil.disk_usage(kuzu_cache).free / (1024**3)
+                if free_gb < 9.0:
+                    print(
+                        f"WARNING: Only {free_gb:.1f} GiB free on {kuzu_cache}; skipping ~7.3 GB char-shape zip "
+                        "(katakana source)."
+                    )
+                    use_charshape = False
+            except OSError:
+                pass
+    if use_charshape:
+        try:
+            print("Fetching/verifying CODH char-shape full dataset (katakana + hentaigana)...")
+            ensure_charshape(kuzu_cache)
+        except Exception as exc:  # noqa: BLE001
+            print(f"WARNING: char-shape download failed ({exc}); building bank without char-shape.")
+            use_charshape = False
+
+    etl_url = etl9g_zip_url.strip() or os.environ.get("ETL9G_ZIP_URL", "").strip()
+    etl9g_dir = None
+    try:
+        etl9g_dir = ensure_etl9g_dir(kuzu_cache, zip_url=etl_url)
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARNING: ETL9G setup failed ({exc}); continuing without ETL9G.")
+    use_etl9g = etl9g_dir is not None
+    if use_etl9g:
+        print(f"Including ETL9G glyphs from {etl9g_dir}")
+
+    if bank_is_current(
+        bank_dest,
+        per_label=kuzushiji_per_label,
+        include_test=True,
+        include_kanji=fetch_kuzushiji_kanji,
+        kanji_per_label=0,
+        include_charshape=use_charshape,
+        include_etl9g=use_etl9g,
+        cache_dir=kuzu_cache,
+    ):
+        print(f"Reusing cached Kuzushiji/ETL9G/char-shape bank at {bank_dest}")
+        return bank_dest.resolve()
+
+    print(
+        f"Building real-kana bank at {bank_dest} "
+        f"(per_label={kuzushiji_per_label}, kanji={fetch_kuzushiji_kanji}, "
+        f"charshape={use_charshape}, etl9g={use_etl9g})..."
+    )
+    marker = build_kuzushiji_bank(
+        kuzu_cache,
+        bank_dest,
+        per_label=kuzushiji_per_label,
+        include_test=True,
+        include_kanji=fetch_kuzushiji_kanji,
+        kanji_per_label=0,
+        include_charshape=use_charshape,
+        include_etl9g=use_etl9g,
+        etl9g_dir=etl9g_dir,
+    )
+    print(f"Built real-kana bank: {marker.get('manifest_rows', 0):,} glyphs across {marker.get('labels', 0)} labels.")
+    return bank_dest.resolve()
+
+
 def _resolve_override_settings(
     split: str,
     run_id: str,
@@ -177,6 +298,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--jpeg-quality", type=int, default=95)
     parser.add_argument("--lowres-prob", type=float, default=0.38)
+    parser.add_argument("--real-kana", default="auto", choices=("auto", "true", "false"))
+    parser.add_argument("--real-kana-prob", type=float, default=0.45)
+    parser.add_argument("--kana-bank", default="", help="Optional existing real-kana bank dir")
+    parser.add_argument("--kuzushiji-per-label", type=int, default=200)
+    parser.add_argument(
+        "--fetch-kuzushiji-kanji",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument(
+        "--fetch-charshape",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument("--etl9g-zip-url", default="", help="Optional ETL9G archive URL (or ETL9G_ZIP_URL env)")
     parser.add_argument("--stream-bg-images", type=int, default=200)
     parser.add_argument("--cache-dir", default=".ci_synth_cache")
     parser.add_argument("--out-dir", default=".ci_synth_out")
@@ -222,6 +358,8 @@ def main(argv: list[str] | None = None) -> int:
             f"edgecase_mode={args.edgecase_mode!r} n_images={args.n_images:,} "
             f"rows_per_shard={args.rows_per_shard:,} run_id={run_id!r} "
             f"override_mode={args.override_mode!r} delete_patterns={effective_deletes} "
+            f"real_kana={args.real_kana!r} kuzushiji_per_label={args.kuzushiji_per_label} "
+            f"fetch_kuzushiji_kanji={args.fetch_kuzushiji_kanji} fetch_charshape={args.fetch_charshape} "
             f"update_card={update_card} workers={args.workers} -> {args.hf_dataset}"
         )
         return 0
@@ -231,8 +369,21 @@ def main(argv: list[str] | None = None) -> int:
 
     fonts_dir = _resolve_fonts(args.fonts_dataset, args.language, cache_root / "fonts" / args.language, hf_token)
     bg_dir = _resolve_backgrounds(cache_root / "animetext_bg", args.stream_bg_images, args.seed, args.workers)
+    kana_bank_dir = _resolve_real_kana_bank(
+        language=args.language,
+        real_kana_mode=args.real_kana,
+        cache_root=cache_root,
+        kana_bank_override=args.kana_bank,
+        kuzushiji_per_label=args.kuzushiji_per_label,
+        fetch_kuzushiji_kanji=args.fetch_kuzushiji_kanji,
+        fetch_charshape=args.fetch_charshape,
+        etl9g_zip_url=args.etl9g_zip_url,
+    )
+    use_real_kana = kana_bank_dir is not None and args.real_kana != "false"
     os.environ["FONTS_ROOT"] = str(fonts_dir)
     os.environ["BACKGROUND_ANIMETEXT_DIR"] = str(bg_dir)
+    if kana_bank_dir is not None:
+        os.environ["REAL_KANA_ROOT"] = str(kana_bank_dir)
 
     lines_cache = cache_root / "lines"
     ec_mode = (args.edgecase_mode or "").strip().lower()
@@ -257,6 +408,9 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             jpeg_quality=args.jpeg_quality,
             lowres_prob=args.lowres_prob,
+            kana_bank=str(kana_bank_dir) if kana_bank_dir is not None else None,
+            real_kana=use_real_kana,
+            real_kana_prob=args.real_kana_prob,
             resume=False,
             override_previous=override_previous,
             override_scope=override_scope,
@@ -353,6 +507,9 @@ def main(argv: list[str] | None = None) -> int:
                 workers=args.workers,
                 seed=args.seed,
                 jpeg_quality=args.jpeg_quality,
+                kana_bank=str(kana_bank_dir) if kana_bank_dir is not None else None,
+                real_kana=use_real_kana,
+                real_kana_prob=min(1.0, args.real_kana_prob),
                 lines_path="",
                 resume=False,
                 override_previous=override_previous,
@@ -391,7 +548,7 @@ def main(argv: list[str] | None = None) -> int:
         "--fonts-root", str(fonts_dir),
         "--vertical", vertical,
         "--bubble-prob", "0.80",
-        "--real-kana", "false",
+        "--real-kana", ("auto" if use_real_kana else "false"),
         "--jpeg-quality", str(args.jpeg_quality),
         "--seed", str(args.seed),
         "--n-images", str(args.n_images),
@@ -399,6 +556,8 @@ def main(argv: list[str] | None = None) -> int:
         "--workers", str(max(1, args.workers)),
         "--start-method", "spawn",
     ]
+    if kana_bank_dir is not None:
+        gen_args.extend(["--kana-bank", str(kana_bank_dir)])
     _run_subprocess(script, gen_args)
     _run_subprocess(script, ["validate", "--out-dir", str(out_path), "--split", args.split, "--run-id", run_id])
 

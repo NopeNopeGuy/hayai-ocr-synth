@@ -113,7 +113,7 @@ SPLIT_CONFIGS: dict[str, dict] = {
         "crop_preset": "mixed",
         "edgecase_mode": "realistic_all",
         "fonts_fetch_mode": "all_languages",
-        "real_kana": "false",
+        "real_kana": "auto",
     },
 }
 
@@ -233,7 +233,7 @@ def detect_affected_splits(
             else:
                 _add(ALL_SPLITS, path)
         elif path.startswith("manga_ocr_dev/real_kana/"):
-            _add(("japanese", "japanese_edgecases"), path)
+            _add(("japanese", "japanese_edgecases", "realistic"), path)
         elif path in (
             "manga_ocr_dev/synthetic_data_generator/renderer.py",
             "manga_ocr_dev/synthetic_data_generator/utils.py",
