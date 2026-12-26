@@ -169,16 +169,6 @@ def _resolve_real_kana_bank(
             return cand
         print(f"WARNING: --kana-bank={cand} does not exist; falling back to Kuzushiji cache.")
 
-    # Reuse the repository-local bank (e.g. assets/handwriting/kana_bank.npz) if present.
-    repo_bank = REPO_ROOT / "assets" / "handwriting"
-    if (
-        (repo_bank / "kana_bank.npz").is_file()
-        or (repo_bank / "glyphs.npz").is_file()
-        or (repo_bank / "manifest.jsonl").is_file()
-    ):
-        print(f"Using repository-local real-kana bank: {repo_bank}")
-        return repo_bank.resolve()
-
     import shutil
 
     from manga_ocr_dev.real_kana.kuzushiji import (

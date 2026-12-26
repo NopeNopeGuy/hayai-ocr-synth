@@ -304,11 +304,24 @@ def test_resolve_real_kana_bank_respects_mode_and_override(tmp_path: Path):
     )
 
 
-@pytest.mark.skipif(
-    not (HAS_FONT and (Path(__file__).resolve().parents[1] / "assets" / "handwriting" / "kana_bank.npz").is_file()),
-    reason="NotoSansCJK or local kana_bank.npz not available",
-)
+@pytest.mark.skipif(not HAS_FONT, reason="NotoSansCJK not installed")
 def test_realistic_pipeline_attaches_real_kana_bank(tmp_path: Path, monkeypatch):
+    from manga_ocr_dev.real_kana.bank import build_manifest
+    from manga_ocr_dev.real_kana.config import KanaConfig, ensure_bank_dirs
+    from manga_ocr_dev.real_kana.utils import mask_to_rgba
+
+    # Build a tiny offline test bank covering kana used in JA_BLOCKS.
+    bank_dir = tmp_path / "mini_bank"
+    paths = ensure_bank_dirs(bank_dir)
+    for ch in "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをんっ":
+        glyph_dir = paths["glyphs"] / ch
+        glyph_dir.mkdir(parents=True, exist_ok=True)
+        alpha = np.zeros((40, 40), dtype=np.uint8)
+        cv2.circle(alpha, (20, 20), 14, 255, 4)
+        rgba = mask_to_rgba(alpha, (0, 0, 0))
+        rgba.save(glyph_dir / f"test_{ord(ch):04x}.png")
+    build_manifest(bank_dir, KanaConfig())
+
     fonts_dir = tmp_path / "fonts"
     fonts_dir.mkdir()
     os.symlink(FONT_CJK, fonts_dir / "NotoSansCJK-Regular.ttc")
@@ -345,7 +358,7 @@ def test_realistic_pipeline_attaches_real_kana_bank(tmp_path: Path, monkeypatch)
         workers=1,
         seed=5,
         lowres_prob=0.25,
-        kana_bank=repo_root / "assets" / "handwriting",
+        kana_bank=bank_dir,
         real_kana=True,
         real_kana_prob=1.0,
         skip_preview=True,
