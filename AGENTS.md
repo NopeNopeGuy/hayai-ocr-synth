@@ -74,7 +74,7 @@ python -m manga_ocr_dev.synthetic_data_generator.run_generate --help
 
 - The Hugging Face dataset is `JustANormalTinkerer/hayai-synth-multilingual` (splits:
   `japanese`, `chinese`, `korean`, `english`, `japanese_edgecases`, `japanese_dakuten`,
-  `japanese_furigana`, `korean_edgecases`, `realistic`).
+  `japanese_furigana`, `japanese_historical`, `korean_edgecases`, `realistic`).
 - `.github/workflows/regenerate-hf-splits.yml` is **manual only** (`workflow_dispatch`,
   no `push` trigger) and runs **directly on GitHub Actions — do not use Modal** for CI
   regeneration. It detects affected splits with `tools/detect_affected_splits.py` and

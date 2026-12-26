@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       splits:
-        description: "Splits to regenerate ('auto', 'all', or comma-separated e.g. 'realistic,japanese_furigana')"
+        description: "Splits to regenerate ('auto', 'all', or comma-separated e.g. 'realistic,japanese_historical')"
         required: false
         default: "auto"
         type: string
@@ -176,7 +176,7 @@ jobs:
           pip install -e ".[furigana]" "datasets>2.7.0" huggingface_hub pyarrow fire fonttools budoux scipy opencv-python-headless tqdm pillow pandas
 
       - name: Cache fonts for ${{ matrix.language }}
-        if: inputs.dry_run != true
+        if: inputs.dry_run != true && matrix.fonts_fetch_mode != 'none'
         uses: actions/cache@v4
         with:
           path: .ci_synth_cache/fonts/${{ matrix.language }}
@@ -190,7 +190,7 @@ jobs:
           key: animetext-bg-${{ inputs.stream_bg_images || '200' }}-v1
 
       - name: Cache Kuzushiji, char-shape, and ETL9G real-kana bank
-        if: inputs.dry_run != true && inputs.real_kana != 'false' && (matrix.language == 'ja' || matrix.language == 'multi')
+        if: inputs.dry_run != true && inputs.real_kana != 'false' && matrix.split != 'japanese_historical' && (matrix.language == 'ja' || matrix.language == 'multi')
         uses: actions/cache@v4
         with:
           path: |

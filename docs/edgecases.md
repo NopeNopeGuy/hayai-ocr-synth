@@ -6,6 +6,7 @@ Three modules extend the base renderer with challenging manga and webtoon OCR la
 - `manga_ocr_dev/synthetic_data_generator/edgecases_extra.py` — bouten emphasis marks, split bubbles, ink-weight stress, narration bars, webtoon pastel + chroma bleed, steep rotation, mixed vertical scripts, back-page bleed-through, hard negatives (`transcription == ""`), and anthology OCR crops.
 - `manga_ocr_dev/synthetic_data_generator/edgecases_ko.py` — Korean manhwa/webtoon edge-case split (`korean_edgecases`): vertical condensed brush Hangul SFX (spiky shout bubbles and white halos), monochrome/duotone color-wash tinted panels, irregular shout bursts, steeply tilted SFX, floating handwritten SFX, vertical Korean dialogue, pastel webtoon chroma bleed, and hard scan warps.
 - `manga_ocr_dev/synthetic_data_generator/realistic.py` — realistic multilingual split (`realistic`): combines `ja`, `ja` with `<ruby>` furigana, `zh`, `ko`, and `en` in one split with tight detector-style crops, sparse handwritten asides, soft outer glow halos, hollow and gray-fill+outline lettering, expressive punctuation/symbols, border slivers, subpixel chroma fringing, WebP/JPEG recompression, and authentic low-resolution crops.
+- `manga_ocr_dev/synthetic_data_generator/historical.py` — historical Japanese manga-styled split (`japanese_historical`): pulls real vertical line images and human transcriptions from `Kotomiya07/premodern-japanese-books-line-ocr` (rotated 90° CW to upright vertical) and `ybeach/hi-ocr-dataset` (`line` config), flattens aged paper into an anti-aliased BGRA brush-ink layer, and composites it into speech bubbles, narration boxes, white-haloed floating lettering, dramatic SFX, dark panels, monochrome archival print, and warped/degraded manga crops.
 
 ## Running edge-case splits
 
@@ -25,6 +26,9 @@ python tools/run_ci_split.py --split korean_edgecases --language ko --edgecase-m
 
 # Japanese furigana (<ruby>base<rt>reading</rt></ruby> labels)
 python tools/run_ci_split.py --split japanese_furigana --language ja --edgecase-mode furigana_all --n-images 50000
+
+# Historical Japanese manga-styled split (Kotomiya07 + ybeach/hi-ocr-dataset line)
+python tools/run_ci_split.py --split japanese_historical --language ja --edgecase-mode historical_all --n-images 50000
 
 # Realistic multilingual split (ja, ja furigana, zh, ko, en + low-res crops)
 python tools/run_ci_split.py --split realistic --language multi --edgecase-mode realistic_all --n-images 100000
@@ -98,6 +102,21 @@ Implemented in `manga_ocr_dev/synthetic_data_generator/furigana.py`. Uses `fugas
 | `furigana_flat` | `flat` | Unbubbled dialogue over manga backgrounds with scaled white ruby outlines |
 
 Requires the optional `furigana` extra: `pip install -e ".[furigana]"`.
+
+## Historical Japanese split (`japanese_historical`)
+
+Implemented in `manga_ocr_dev/synthetic_data_generator/historical.py`. Streams real vertical Japanese line crops from `Kotomiya07/premodern-japanese-books-line-ocr` (default redistributable licenses `PDM-1.0,CC-BY-4.0`, rotated 90° CW to upright vertical order) and `ybeach/hi-ocr-dataset` (`line` configuration, filtered by `min_correlation >= 0.80`, mixed via `--ybeach-ratio`, default `0.15`). Ground truth is the source line text verbatim (edge whitespace/control characters stripped, never truncated) with `vertical=True`, and an `attribution-<run_id>.jsonl` sidecar preserves per-image `source_id`, `license`, and `attribution` records.
+
+| Mode | Aliases | What it generates |
+|---|---|---|
+| `historical_all` | `all`, `historical`, `hist_all`, `japanese_historical` | Weighted mix of all modes below (`24/22/16/12/10/8/8`) |
+| `hist_bubble_v` | `bubble`, `bubble_v` | Vertical speech bubbles (`round`, `thought`, `whisper`, `tremble`, `shout`) over manga art/screentone |
+| `hist_narration` | `narration` | Clean white, off-white, gray, or dark narration boxes with optional border, bleed-through, and rules |
+| `hist_flat_halo` | `flat`, `flat_halo` | Floating brush ink with thick contrasting halo outline over manga backgrounds, screentone, or speedlines |
+| `hist_sfx_style` | `sfx`, `sfx_style` | Chromatic/sumi brush lettering with thick halo, glow, optional color wash, speedlines, and tilt/perspective |
+| `hist_dark_dramatic` | `dark`, `dark_dramatic` | Inverted bright/white/tinted brush ink with glow over dark or dark-screentone panels |
+| `hist_paper_manga` | `paper`, `paper_manga` | Monochrome or lightly toned archival print with optional ordered dithering, gutter shadow, crease, and borders |
+| `hist_scan_warped` | `warped`, `scan_warped` | Bubble/narration/flat crops with `apply_hard_warps_bgr` (perspective, curl, spiky borders, moiré, crease, dust, photocopy) |
 
 ## Korean edge-case modes (`korean_edgecases`)
 

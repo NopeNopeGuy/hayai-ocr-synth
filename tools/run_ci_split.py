@@ -305,6 +305,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--etl9g-zip-url", default="", help="Optional ETL9G archive URL (or ETL9G_ZIP_URL env)")
     parser.add_argument("--stream-bg-images", type=int, default=200)
+    parser.add_argument("--kotomiya-dataset", default="Kotomiya07/premodern-japanese-books-line-ocr")
+    parser.add_argument("--kotomiya-split", default="train")
+    parser.add_argument(
+        "--kotomiya-licenses",
+        default="PDM-1.0,CC-BY-4.0",
+        help="Comma-separated allowed Kotomiya07 image licenses (empty allows all)",
+    )
+    parser.add_argument("--max-kotomiya-shards", type=int, default=0)
+    parser.add_argument(
+        "--delete-kotomiya-shards",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Delete each Kotomiya07 parquet shard after reading to keep disk usage low",
+    )
+    parser.add_argument("--ybeach-dataset", default="ybeach/hi-ocr-dataset")
+    parser.add_argument("--ybeach-ratio", type=float, default=0.15)
+    parser.add_argument("--ybeach-min-correlation", type=float, default=0.80)
     parser.add_argument("--cache-dir", default=".ci_synth_cache")
     parser.add_argument("--out-dir", default=".ci_synth_out")
     parser.add_argument("--run-id", default="")
@@ -358,8 +375,50 @@ def main(argv: list[str] | None = None) -> int:
     if push_to_hub and not hf_token:
         raise SystemExit("HF_TOKEN environment variable is required to download fonts and upload shards.")
 
-    fonts_dir = _resolve_fonts(args.fonts_dataset, args.language, cache_root / "fonts" / args.language, hf_token)
+    ec_mode = (args.edgecase_mode or "").strip().lower()
+    is_historical = args.split == "japanese_historical" or ec_mode.startswith(("historical", "hist_"))
     bg_dir = _resolve_backgrounds(cache_root / "animetext_bg", args.stream_bg_images, args.seed, args.workers)
+    os.environ["BACKGROUND_ANIMETEXT_DIR"] = str(bg_dir)
+
+    if is_historical:
+        from manga_ocr_dev.synthetic_data_generator.historical import run_historical_pipeline
+
+        raw_lics = (args.kotomiya_licenses or "").strip()
+        allowed_lics = [x.strip() for x in raw_lics.split(",") if x.strip()] if raw_lics else None
+        run_historical_pipeline(
+            edgecase_mode=ec_mode or "historical_all",
+            repo_dir=REPO_ROOT,
+            resolved_bg_dir=bg_dir,
+            cache_dir=cache_root / "historical",
+            out_path=out_path,
+            hf_dataset=args.hf_dataset,
+            hf_token=hf_token,
+            split=args.split,
+            run_id=run_id,
+            n_images=args.n_images,
+            rows_per_shard=args.rows_per_shard,
+            seed=args.seed,
+            jpeg_quality=args.jpeg_quality,
+            kotomiya_dataset=args.kotomiya_dataset,
+            kotomiya_split=args.kotomiya_split,
+            kotomiya_licenses=allowed_lics,
+            max_kotomiya_shards=(args.max_kotomiya_shards if args.max_kotomiya_shards > 0 else None),
+            delete_kotomiya_shards=bool(args.delete_kotomiya_shards),
+            ybeach_dataset=args.ybeach_dataset,
+            ybeach_ratio=float(args.ybeach_ratio),
+            ybeach_min_correlation=float(args.ybeach_min_correlation),
+            override_previous=override_previous,
+            override_scope=override_scope,
+            delete_patterns=explicit_deletes or None,
+            skip_preview=True,
+            preview_only=False,
+            push_to_hub=push_to_hub,
+            update_card=update_card,
+            run_script_fn=_run_subprocess,
+        )
+        return 0
+
+    fonts_dir = _resolve_fonts(args.fonts_dataset, args.language, cache_root / "fonts" / args.language, hf_token)
     kana_bank_dir = _resolve_real_kana_bank(
         language=args.language,
         real_kana_mode=args.real_kana,
@@ -372,12 +431,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     use_real_kana = kana_bank_dir is not None and args.real_kana != "false"
     os.environ["FONTS_ROOT"] = str(fonts_dir)
-    os.environ["BACKGROUND_ANIMETEXT_DIR"] = str(bg_dir)
     if kana_bank_dir is not None:
         os.environ["REAL_KANA_ROOT"] = str(kana_bank_dir)
 
     lines_cache = cache_root / "lines"
-    ec_mode = (args.edgecase_mode or "").strip().lower()
 
     if args.split == "realistic" or args.language == "multi" or ec_mode.startswith("realistic"):
         from manga_ocr_dev.synthetic_data_generator.realistic import run_realistic_pipeline

@@ -23,6 +23,12 @@ def test_japanese_furigana_only():
     assert "japanese_furigana" in reasons
 
 
+def test_japanese_historical_only():
+    splits, reasons = detect_affected_splits(["manga_ocr_dev/synthetic_data_generator/historical.py"])
+    assert splits == ["japanese_historical"]
+    assert "japanese_historical" in reasons
+
+
 def test_realistic_only():
     splits, reasons = detect_affected_splits(["manga_ocr_dev/synthetic_data_generator/realistic.py"])
     assert splits == ["realistic"]
