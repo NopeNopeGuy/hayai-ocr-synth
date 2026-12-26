@@ -322,6 +322,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ybeach-dataset", default="ybeach/hi-ocr-dataset")
     parser.add_argument("--ybeach-ratio", type=float, default=0.15)
     parser.add_argument("--ybeach-min-correlation", type=float, default=0.80)
+    parser.add_argument("--stack-prob", type=float, default=0.42)
+    parser.add_argument("--max-stack-lines", type=int, default=4)
     parser.add_argument("--cache-dir", default=".ci_synth_cache")
     parser.add_argument("--out-dir", default=".ci_synth_out")
     parser.add_argument("--run-id", default="")
@@ -407,6 +409,8 @@ def main(argv: list[str] | None = None) -> int:
             ybeach_dataset=args.ybeach_dataset,
             ybeach_ratio=float(args.ybeach_ratio),
             ybeach_min_correlation=float(args.ybeach_min_correlation),
+            stack_prob=float(args.stack_prob),
+            max_stack_lines=int(args.max_stack_lines),
             override_previous=override_previous,
             override_scope=override_scope,
             delete_patterns=explicit_deletes or None,

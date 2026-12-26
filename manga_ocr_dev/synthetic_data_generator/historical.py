@@ -392,13 +392,10 @@ def _alpha_over_bgra(dst: np.ndarray, src: np.ndarray) -> np.ndarray:
     return out
 
 
-def extract_ink_layer_bgra(
-    img: np.ndarray,
+def _render_alpha_to_bgra(
+    alpha: np.ndarray,
     *,
-    rng=None,
     ink_color: tuple[int, int, int] = (12, 12, 12),
-    gamma: float | None = None,
-    ink_weight: str | None = None,
     halo_px: int = 0,
     halo_color: tuple[int, int, int] = (255, 255, 255),
     glow_blur: float = 0.0,
@@ -406,24 +403,11 @@ def extract_ink_layer_bgra(
     glow_alpha: float = 0.0,
     pad: int = 0,
     preserve_tone: bool = False,
-) -> tuple[np.ndarray, float]:
-    """Extract a clean BGRA brush-ink layer (with optional halo & glow) from a scan.
-
-    Returns ``(bgra, ink_coverage_ratio)``.  If the scan is blank or lacks
-    usable contrast, ``ink_coverage_ratio`` is ``0.0``.
-    """
-    rng = rng if rng is not None else np.random
-    gray = _to_gray(img)
-    norm = _flatten_paper_illumination(gray)
-    alpha, cov = _estimate_ink_alpha(norm, rng=rng, gamma=gamma, ink_weight=ink_weight)
-    if cov <= 0.002 or cov >= 0.85:
-        h, w = gray.shape[:2]
-        return np.zeros((h, w, 4), dtype=np.uint8), 0.0
-
+) -> np.ndarray:
+    """Render a unified ``[0, 1]`` alpha matte into a BGRA brush-ink layer."""
     extra_pad = max(int(pad), int(halo_px) + (math.ceil(glow_blur * 2.5) if glow_blur > 0 else 0))
     if extra_pad > 0:
         alpha = np.pad(alpha, ((extra_pad, extra_pad), (extra_pad, extra_pad)), mode="constant", constant_values=0.0)
-        norm = np.pad(norm, ((extra_pad, extra_pad), (extra_pad, extra_pad)), mode="constant", constant_values=1.0)
 
     h, w = alpha.shape[:2]
     layer = np.zeros((h, w, 4), dtype=np.uint8)
@@ -470,7 +454,118 @@ def extract_ink_layer_bgra(
         ink_layer[:, :, 2] = int(ink_color[2])
     ink_layer[:, :, 3] = np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
 
-    layer = _alpha_over_bgra(layer, ink_layer)
+    return _alpha_over_bgra(layer, ink_layer)
+
+
+def stack_historical_alpha_columns(
+    alphas: Sequence[np.ndarray],
+    rng=None,
+    *,
+    gap_ratio: float | None = None,
+    align_mode: str = "auto",
+    scale_jitter: bool = True,
+) -> np.ndarray:
+    """Stack vertical ink alpha columns side-by-side **right-to-left** (Japanese order).
+
+    ``alphas[0]`` is placed in the rightmost column and ``alphas[-1]`` in the
+    leftmost column so standard top-to-bottom, right-to-left reading order
+    matches ``"".join(texts)``.
+    """
+    if not alphas:
+        return np.zeros((0, 0), dtype=np.float32)
+    if len(alphas) == 1:
+        return alphas[0]
+
+    rng = rng if rng is not None else np.random
+    prepared: list[np.ndarray] = []
+    for a in alphas:
+        cur = a.astype(np.float32, copy=False)
+        if scale_jitter and min(cur.shape[:2]) >= 24:
+            sc = _rng_float(rng, 0.90, 1.08)
+            nw = max(16, round(cur.shape[1] * sc))
+            nh = max(16, round(cur.shape[0] * sc))
+            if nw != cur.shape[1] or nh != cur.shape[0]:
+                interp = cv2.INTER_AREA if sc < 1.0 else cv2.INTER_LINEAR
+                cur = cv2.resize(cur, (nw, nh), interpolation=interp)
+        prepared.append(cur)
+
+    med_w = float(np.median([p.shape[1] for p in prepared]))
+    g_ratio = float(gap_ratio) if gap_ratio is not None else _rng_float(rng, 0.06, 0.34)
+    gap_px = max(2, round(med_w * g_ratio))
+
+    mode = align_mode
+    if mode == "auto":
+        mode = _rng_choice(rng, ("top", "center", "stagger"), p=[0.48, 0.34, 0.18])
+
+    max_h = max(p.shape[0] for p in prepared)
+    y_offsets: list[int] = []
+    for idx, p in enumerate(prepared):
+        slack = max(0, max_h - p.shape[0])
+        if mode == "center":
+            y_off = slack // 2 + (_rng_int(rng, -min(10, slack // 4 + 1), min(10, slack // 4 + 1) + 1) if slack > 8 else 0)
+            y_off = int(np.clip(y_off, 0, slack))
+        elif mode == "stagger":
+            jitter = round(med_w * _rng_float(rng, 0.0, 0.55)) * idx
+            y_off = jitter if slack == 0 else min(slack + round(med_w * 0.25), _rng_int(rng, 0, max(1, slack + 1)))
+        else:  # top (natural manga dialogue/book alignment with optional subtle step)
+            y_off = _rng_int(rng, 0, max(1, round(med_w * 0.22))) if _rng_bool(rng, 0.45) else 0
+        y_offsets.append(max(0, y_off))
+
+    canvas_h = max(y + p.shape[0] for y, p in zip(y_offsets, prepared))
+    canvas_w = sum(p.shape[1] for p in prepared) + gap_px * (len(prepared) - 1)
+    canvas = np.zeros((canvas_h, canvas_w), dtype=np.float32)
+
+    # Place reading-order columns from RIGHT to LEFT.
+    x_right = canvas_w
+    for p, y0 in zip(prepared, y_offsets):
+        pw = p.shape[1]
+        ph = p.shape[0]
+        x0 = x_right - pw
+        canvas[y0 : y0 + ph, x0:x_right] = np.maximum(canvas[y0 : y0 + ph, x0:x_right], p)
+        x_right = x0 - gap_px
+
+    return canvas
+
+
+def extract_ink_layer_bgra(
+    img: np.ndarray,
+    *,
+    rng=None,
+    ink_color: tuple[int, int, int] = (12, 12, 12),
+    gamma: float | None = None,
+    ink_weight: str | None = None,
+    halo_px: int = 0,
+    halo_color: tuple[int, int, int] = (255, 255, 255),
+    glow_blur: float = 0.0,
+    glow_color: tuple[int, int, int] = (255, 255, 255),
+    glow_alpha: float = 0.0,
+    pad: int = 0,
+    preserve_tone: bool = False,
+) -> tuple[np.ndarray, float]:
+    """Extract a clean BGRA brush-ink layer (with optional halo & glow) from a scan.
+
+    Returns ``(bgra, ink_coverage_ratio)``.  If the scan is blank or lacks
+    usable contrast, ``ink_coverage_ratio`` is ``0.0``.
+    """
+    rng = rng if rng is not None else np.random
+    gray = _to_gray(img)
+    norm = _flatten_paper_illumination(gray)
+    alpha, cov = _estimate_ink_alpha(norm, rng=rng, gamma=gamma, ink_weight=ink_weight)
+    if cov <= 0.002 or cov >= 0.85:
+        h, w = gray.shape[:2]
+        return np.zeros((h, w, 4), dtype=np.uint8), 0.0
+
+    layer = _render_alpha_to_bgra(
+        alpha,
+        ink_color=ink_color,
+        halo_px=halo_px,
+        halo_color=halo_color,
+        glow_blur=glow_blur,
+        glow_color=glow_color,
+        glow_alpha=glow_alpha,
+        pad=pad,
+        preserve_tone=preserve_tone,
+    )
     return layer, cov
 
 
@@ -653,11 +748,10 @@ def _render_bubble_composite(
     return _to_bgr(out), ink_box, chosen_style
 
 
-def _render_paper_manga_style(line_img: np.ndarray, rng) -> tuple[np.ndarray, tuple[int, int, int, int]]:
-    """Convert a historical scan into monochrome/lightly-toned manga print style."""
+def _prepare_paper_mono_column(line_img: np.ndarray, rng) -> np.ndarray:
+    """Flatten one historical line scan into clean monochrome/fiber-blended manga print."""
     gray = _to_gray(line_img)
     norm = _flatten_paper_illumination(gray)
-    # Enhance contrast so aged paper becomes bright clean print gray/white and ink pops dark.
     bg_l = float(np.percentile(norm, 90))
     ink_l = float(np.percentile(norm, 3))
     spread = max(0.08, bg_l - ink_l)
@@ -665,10 +759,40 @@ def _render_paper_manga_style(line_img: np.ndarray, rng) -> tuple[np.ndarray, tu
     gamma = _rng_float(rng, 0.65, 1.35)
     mono = np.clip(np.power(stretched, gamma) * 255.0, 0, 255).astype(np.uint8)
 
-    # Blend subtle authentic paper fiber texture back in (15-35%).
-    blend_orig = _rng_float(rng, 0.10, 0.32)
+    blend_orig = _rng_float(rng, 0.10, 0.30)
     out_g = np.clip(mono.astype(np.float32) * (1.0 - blend_orig) + gray.astype(np.float32) * blend_orig, 0, 255)
-    out_g_u8 = out_g.astype(np.uint8)
+    return out_g.astype(np.uint8)
+
+
+def _render_paper_manga_style(
+    line_imgs: Sequence[np.ndarray] | np.ndarray,
+    rng,
+) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    """Convert one or more historical scans into right-to-left monochrome manga print."""
+    imgs = [line_imgs] if isinstance(line_imgs, np.ndarray) else list(line_imgs)
+    cols_u8 = [_prepare_paper_mono_column(im, rng) for im in imgs]
+    if len(cols_u8) == 1:
+        out_g_u8 = cols_u8[0]
+    else:
+        med_w = float(np.median([c.shape[1] for c in cols_u8]))
+        gap_px = max(2, round(med_w * _rng_float(rng, 0.04, 0.22)))
+        align = _rng_choice(rng, ("top", "center"), p=[0.65, 0.35])
+        bg_v = int(np.median([float(np.percentile(c, 88)) for c in cols_u8]))
+        max_h = max(c.shape[0] for c in cols_u8)
+        total_w = sum(c.shape[1] for c in cols_u8) + gap_px * (len(cols_u8) - 1)
+        canvas = np.full((max_h, total_w), bg_v, dtype=np.uint8)
+        draw_rules = _rng_bool(rng, 0.28)
+        x_right = total_w
+        for idx, col in enumerate(cols_u8):
+            ch, cw = col.shape[:2]
+            x0 = x_right - cw
+            y0 = (max_h - ch) // 2 if align == "center" else 0
+            canvas[y0 : y0 + ch, x0:x_right] = col
+            if draw_rules and idx + 1 < len(cols_u8):
+                rx = max(0, x0 - max(1, gap_px // 2))
+                cv2.line(canvas, (rx, 4), (rx, max(4, max_h - 5)), _rng_int(rng, 35, 95), 1)
+            x_right = x0 - gap_px
+        out_g_u8 = canvas
 
     # Optional subtle halftone screentone / ordered dithering.
     if _rng_bool(rng, 0.40):
@@ -699,38 +823,92 @@ def _render_paper_manga_style(line_img: np.ndarray, rng) -> tuple[np.ndarray, tu
     return out, ink_box
 
 
-def stylize_historical_line_bgr(
-    raw_img: np.ndarray,
+def _extract_stacked_ink_bgra(
+    line_imgs: Sequence[np.ndarray],
     *,
-    source_kind: str,
-    text: str,
+    rng,
+    ink_color: tuple[int, int, int] = (12, 12, 12),
+    gamma: float | None = None,
+    ink_weight: str | None = None,
+    halo_px: int = 0,
+    halo_color: tuple[int, int, int] = (255, 255, 255),
+    glow_blur: float = 0.0,
+    glow_color: tuple[int, int, int] = (255, 255, 255),
+    glow_alpha: float = 0.0,
+    pad: int = 0,
+    preserve_tone: bool = False,
+    gap_ratio: float | None = None,
+    align_mode: str = "auto",
+) -> tuple[np.ndarray, float]:
+    """Extract & stack 1+ vertical line scans RTL, then apply shared halo/glow/ink."""
+    alphas: list[np.ndarray] = []
+    covs: list[float] = []
+    for im in line_imgs:
+        gray = _to_gray(im)
+        norm = _flatten_paper_illumination(gray)
+        alpha, cov = _estimate_ink_alpha(norm, rng=rng, gamma=gamma, ink_weight=ink_weight)
+        if cov <= 0.002 or cov >= 0.85:
+            return np.zeros((1, 1, 4), dtype=np.uint8), 0.0
+        alphas.append(alpha)
+        covs.append(cov)
+
+    unified = stack_historical_alpha_columns(alphas, rng=rng, gap_ratio=gap_ratio, align_mode=align_mode)
+    layer = _render_alpha_to_bgra(
+        unified,
+        ink_color=ink_color,
+        halo_px=halo_px,
+        halo_color=halo_color,
+        glow_blur=glow_blur,
+        glow_color=glow_color,
+        glow_alpha=glow_alpha,
+        pad=pad,
+        preserve_tone=preserve_tone,
+    )
+    return layer, float(np.mean(covs))
+
+
+def stylize_historical_lines_bgr(
+    raw_imgs: Sequence[np.ndarray],
+    *,
+    source_kinds: Sequence[str],
+    texts: Sequence[str],
     renderer=None,
     rng=None,
     mode: str | None = None,
-    bbox_width: int | None = None,
-    bbox_height: int | None = None,
+    bbox_widths: Sequence[int | None] | None = None,
+    bbox_heights: Sequence[int | None] | None = None,
+    gap_ratio: float | None = None,
+    align_mode: str = "auto",
     lowres_prob: float = 0.26,
     allow_postprocess: bool = True,
 ) -> tuple[np.ndarray, dict] | None:
-    """Transform a raw historical vertical line scan into a stylized manga OCR crop.
+    """Transform 1 or more historical vertical line scans into a manga OCR crop.
 
-    Returns ``(img_bgr, meta_dict)`` or ``None`` if the input image or text is
-    unusable/blank/degenerate.  Never modifies or truncates ``text``.
+    When multiple lines are passed, they are stacked side-by-side **right-to-left**
+    so ``transcription == "".join(clean_historical_text(t) for t in texts)``
+    matches standard Japanese vertical reading order.  Shared manga effects
+    (bubble, narration box, halo, glow, speedlines, color wash, dark panel,
+    monochrome paper, warps) wrap the entire multi-column block together.
     """
     rng = rng if rng is not None else np.random.default_rng()
-    cleaned_text = clean_historical_text(text)
-    if not cleaned_text:
+    if not raw_imgs or not (len(raw_imgs) == len(source_kinds) == len(texts)):
         return None
 
-    oriented = orient_historical_line(
-        raw_img,
-        source_kind=source_kind,
-        bbox_width=bbox_width,
-        bbox_height=bbox_height,
-    )
-    if oriented is None:
-        return None
+    cleaned_texts: list[str] = []
+    oriented_imgs: list[np.ndarray] = []
+    for i, (raw_img, kind, txt) in enumerate(zip(raw_imgs, source_kinds, texts)):
+        ct = clean_historical_text(txt)
+        if not ct:
+            return None
+        bw = bbox_widths[i] if bbox_widths is not None else None
+        bh = bbox_heights[i] if bbox_heights is not None else None
+        oriented = orient_historical_line(raw_img, source_kind=kind, bbox_width=bw, bbox_height=bh)
+        if oriented is None:
+            return None
+        cleaned_texts.append(ct)
+        oriented_imgs.append(oriented)
 
+    n_lines = len(oriented_imgs)
     if mode is None:
         names = [m for m, _ in DEFAULT_HISTORICAL_MIX]
         weights = [w for _, w in DEFAULT_HISTORICAL_MIX]
@@ -738,7 +916,15 @@ def stylize_historical_line_bgr(
     else:
         chosen_mode = mode
 
-    if chosen_mode == "hist_sfx_style":
+    # Keep stacked multi-column blocks harmoniously sized like real manga bubbles/boxes.
+    if n_lines > 1:
+        if chosen_mode == "hist_sfx_style":
+            target_w = _rng_int(rng, 44, 86)
+        elif chosen_mode == "hist_bubble_v":
+            target_w = _rng_int(rng, 34, 68)
+        else:
+            target_w = _rng_int(rng, 36, 74)
+    elif chosen_mode == "hist_sfx_style":
         target_w = _rng_int(rng, 52, 118)
     elif chosen_mode == "hist_bubble_v":
         target_w = _rng_int(rng, 38, 86)
@@ -749,14 +935,26 @@ def stylize_historical_line_bgr(
     else:
         target_w = _rng_int(rng, 38, 96)
 
-    line_img = resize_historical_line(oriented, target_width=target_w, max_height=1400, min_width=26)
+    max_h = 1150 if n_lines > 1 else 1400
+    line_imgs = [
+        resize_historical_line(im, target_width=target_w, max_height=max_h, min_width=24)
+        for im in oriented_imgs
+    ]
+    ref_w = round(float(np.median([im.shape[1] for im in line_imgs])))
     ink_weight = _rng_choice(rng, (None, None, None, "bleed", "thin"))
-    applied: dict[str, Any] = {"mode": chosen_mode}
+    applied: dict[str, Any] = {"mode": chosen_mode, "n_lines": n_lines}
 
     if chosen_mode == "hist_bubble_v":
         ink_col = _rng_choice(rng, _DARK_INK_BGR)
-        bgra, cov = extract_ink_layer_bgra(
-            line_img, rng=rng, ink_color=ink_col, ink_weight=ink_weight, pad=4, preserve_tone=_rng_bool(rng, 0.35)
+        bgra, cov = _extract_stacked_ink_bgra(
+            line_imgs,
+            rng=rng,
+            ink_color=ink_col,
+            ink_weight=ink_weight,
+            pad=4,
+            preserve_tone=_rng_bool(rng, 0.35),
+            gap_ratio=gap_ratio,
+            align_mode=align_mode,
         )
         if cov <= 0.0:
             return None
@@ -770,13 +968,15 @@ def stylize_historical_line_bgr(
         dark_box = _rng_bool(rng, 0.22)
         ink_col = _rng_choice(rng, _LIGHT_INK_BGR[:3]) if dark_box else _rng_choice(rng, _DARK_INK_BGR)
         bg_col = _rng_choice(rng, _DARK_BG_BGR[:3]) if dark_box else _rng_choice(rng, _PAPER_OFFWHITES_BGR)
-        bgra, cov = extract_ink_layer_bgra(
-            line_img,
+        bgra, cov = _extract_stacked_ink_bgra(
+            line_imgs,
             rng=rng,
             ink_color=ink_col,
             ink_weight=ink_weight,
             pad=0,
             preserve_tone=_rng_bool(rng, 0.25),
+            gap_ratio=gap_ratio,
+            align_mode=align_mode,
         )
         if cov <= 0.0:
             return None
@@ -809,10 +1009,10 @@ def stylize_historical_line_bgr(
         light_ink = _rng_bool(rng, 0.22)
         ink_col = _rng_choice(rng, _LIGHT_INK_BGR[:3]) if light_ink else _rng_choice(rng, _DARK_INK_BGR)
         halo_col = (12, 12, 12) if light_ink else (255, 255, 255)
-        halo_px = max(2, round(line_img.shape[1] * _rng_float(rng, 0.055, 0.11)))
+        halo_px = max(2, round(ref_w * _rng_float(rng, 0.055, 0.11)))
         use_glow = _rng_bool(rng, 0.35)
-        bgra, cov = extract_ink_layer_bgra(
-            line_img,
+        bgra, cov = _extract_stacked_ink_bgra(
+            line_imgs,
             rng=rng,
             ink_color=ink_col,
             ink_weight=ink_weight,
@@ -823,6 +1023,8 @@ def stylize_historical_line_bgr(
             glow_alpha=_rng_float(rng, 0.50, 0.85) if use_glow else 0.0,
             pad=10,
             preserve_tone=_rng_bool(rng, 0.30),
+            gap_ratio=gap_ratio,
+            align_mode=align_mode,
         )
         if cov <= 0.0:
             return None
@@ -834,9 +1036,9 @@ def stylize_historical_line_bgr(
         ink_col = _rng_choice(rng, _SFX_INK_BGR)
         ink_lum = 0.114 * ink_col[0] + 0.587 * ink_col[1] + 0.299 * ink_col[2]
         halo_col = (255, 255, 255) if ink_lum < 140.0 else (15, 15, 15)
-        halo_px = max(2, round(line_img.shape[1] * _rng_float(rng, 0.06, 0.13)))
-        bgra, cov = extract_ink_layer_bgra(
-            line_img,
+        halo_px = max(2, round(ref_w * _rng_float(rng, 0.06, 0.13)))
+        bgra, cov = _extract_stacked_ink_bgra(
+            line_imgs,
             rng=rng,
             ink_color=ink_col,
             gamma=_rng_float(rng, 0.52, 0.82),
@@ -848,6 +1050,8 @@ def stylize_historical_line_bgr(
             glow_alpha=_rng_float(rng, 0.55, 0.90),
             pad=12,
             preserve_tone=False,
+            gap_ratio=gap_ratio,
+            align_mode=align_mode,
         )
         if cov <= 0.0:
             return None
@@ -880,19 +1084,21 @@ def stylize_historical_line_bgr(
     elif chosen_mode == "hist_dark_dramatic":
         ink_col = _rng_choice(rng, _LIGHT_INK_BGR)
         use_glow = _rng_bool(rng, 0.60)
-        bgra, cov = extract_ink_layer_bgra(
-            line_img,
+        bgra, cov = _extract_stacked_ink_bgra(
+            line_imgs,
             rng=rng,
             ink_color=ink_col,
             gamma=_rng_float(rng, 0.55, 0.88),
             ink_weight=ink_weight,
-            halo_px=0 if _rng_bool(rng, 0.70) else max(1, line_img.shape[1] // 28),
+            halo_px=0 if _rng_bool(rng, 0.70) else max(1, ref_w // 28),
             halo_color=(18, 18, 22),
             glow_blur=_rng_float(rng, 2.5, 6.5) if use_glow else 0.0,
             glow_color=ink_col if _rng_bool(rng, 0.65) else (180, 180, 220),
             glow_alpha=_rng_float(rng, 0.25, 0.62) if use_glow else 0.0,
             pad=8,
             preserve_tone=_rng_bool(rng, 0.30),
+            gap_ratio=gap_ratio,
+            align_mode=align_mode,
         )
         if cov <= 0.0:
             return None
@@ -902,20 +1108,24 @@ def stylize_historical_line_bgr(
             out = apply_gutter_shadow_bgr(out, strength=_rng_float(rng, 0.12, 0.30), rng=rng)
 
     elif chosen_mode == "hist_paper_manga":
-        out, _ = _render_paper_manga_style(line_img, rng)
+        out, _ = _render_paper_manga_style(line_imgs, rng)
 
     else:  # hist_scan_warped
         sub = _rng_choice(rng, ("bubble", "narration", "flat"))
         ink_col = _rng_choice(rng, _DARK_INK_BGR)
         if sub == "bubble":
-            bgra, cov = extract_ink_layer_bgra(line_img, rng=rng, ink_color=ink_col, ink_weight=ink_weight, pad=4)
+            bgra, cov = _extract_stacked_ink_bgra(
+                line_imgs, rng=rng, ink_color=ink_col, ink_weight=ink_weight, pad=4, gap_ratio=gap_ratio, align_mode=align_mode
+            )
             if cov <= 0.0:
                 return None
             out, ink_box, b_style = _render_bubble_composite(renderer, bgra, rng)
             draw_bub = True
             applied["bubble_style"] = b_style
         elif sub == "narration":
-            bgra, cov = extract_ink_layer_bgra(line_img, rng=rng, ink_color=ink_col, ink_weight=ink_weight, pad=0)
+            bgra, cov = _extract_stacked_ink_bgra(
+                line_imgs, rng=rng, ink_color=ink_col, ink_weight=ink_weight, pad=0, gap_ratio=gap_ratio, align_mode=align_mode
+            )
             if cov <= 0.0:
                 return None
             mt, mb, ml, mr = _tight_margins(rng, min_px=6, max_px=16)
@@ -926,9 +1136,16 @@ def stylize_historical_line_bgr(
             ink_box = (ml, mt, ml + w, mt + h)
             draw_bub = False
         else:
-            halo_px = max(2, round(line_img.shape[1] * _rng_float(rng, 0.05, 0.10)))
-            bgra, cov = extract_ink_layer_bgra(
-                line_img, rng=rng, ink_color=ink_col, ink_weight=ink_weight, halo_px=halo_px, pad=6
+            halo_px = max(2, round(ref_w * _rng_float(rng, 0.05, 0.10)))
+            bgra, cov = _extract_stacked_ink_bgra(
+                line_imgs,
+                rng=rng,
+                ink_color=ink_col,
+                ink_weight=ink_weight,
+                halo_px=halo_px,
+                pad=6,
+                gap_ratio=gap_ratio,
+                align_mode=align_mode,
             )
             if cov <= 0.0:
                 return None
@@ -974,9 +1191,40 @@ def stylize_historical_line_bgr(
     return out, {
         "mode": chosen_mode,
         "vertical": True,
+        "n_lines": n_lines,
+        "transcription": "".join(cleaned_texts),
         "applied_effects": applied,
-        "source_kind": source_kind,
+        "source_kinds": list(source_kinds),
+        "source_kind": source_kinds[0] if len(set(source_kinds)) == 1 else "mixed",
     }
+
+
+def stylize_historical_line_bgr(
+    raw_img: np.ndarray,
+    *,
+    source_kind: str,
+    text: str,
+    renderer=None,
+    rng=None,
+    mode: str | None = None,
+    bbox_width: int | None = None,
+    bbox_height: int | None = None,
+    lowres_prob: float = 0.26,
+    allow_postprocess: bool = True,
+) -> tuple[np.ndarray, dict] | None:
+    """Single-line wrapper around :func:`stylize_historical_lines_bgr`."""
+    return stylize_historical_lines_bgr(
+        [raw_img],
+        source_kinds=[source_kind],
+        texts=[text],
+        renderer=renderer,
+        rng=rng,
+        mode=mode,
+        bbox_widths=[bbox_width] if bbox_width is not None else None,
+        bbox_heights=[bbox_height] if bbox_height is not None else None,
+        lowres_prob=lowres_prob,
+        allow_postprocess=allow_postprocess,
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -1074,6 +1322,7 @@ def load_ybeach_line_records(
                     "source_kind": "ybeach",
                     "source_tag": "historical_ybeach_line",
                     "source_id": str(meta.get("source_id") or stem),
+                    "page_id": str(meta.get("source_id") or ""),
                     "license": str(meta.get("image_terms") or "CC BY 4.0 equivalent"),
                     "attribution": str(meta.get("attribution") or ""),
                     "bbox_width": None,
@@ -1108,6 +1357,7 @@ def _iter_kotomiya_parquet_rows(
             "license",
             "bbox_in_page_width",
             "bbox_in_page_height",
+            "page_id",
             "title",
         )
         if c in available
@@ -1152,6 +1402,7 @@ def _iter_kotomiya_parquet_rows(
                 "source_kind": "kotomiya",
                 "source_tag": f"historical_kotomiya_{lic_slug}",
                 "source_id": str(cols["line_id"][i]) if "line_id" in cols else f"{parquet_path.stem}_{rg_idx}_{i}",
+                "page_id": str(cols["page_id"][i] or "") if "page_id" in cols else "",
                 "license": lic,
                 "attribution": str(cols["title"][i] or "") if "title" in cols else "",
                 "bbox_width": bw,
@@ -1237,6 +1488,84 @@ def iter_kotomiya_lines(
                     pass
 
 
+def _render_group_records(
+    recs: Sequence[dict],
+    *,
+    idx: int,
+    split: str,
+    run_id: str,
+    renderer,
+    rng,
+    mode: str | None,
+    lowres_prob: float,
+    jpeg_quality: int,
+) -> dict | None:
+    if not recs:
+        return None
+    raw_imgs: list[np.ndarray] = []
+    source_kinds: list[str] = []
+    texts: list[str] = []
+    bws: list[int | None] = []
+    bhs: list[int | None] = []
+    for rec in recs:
+        raw = _decode_image_bytes(rec.get("image_bytes"))
+        if raw is None:
+            return None
+        raw_imgs.append(raw)
+        source_kinds.append(rec["source_kind"])
+        texts.append(rec["text"])
+        bws.append(rec.get("bbox_width"))
+        bhs.append(rec.get("bbox_height"))
+
+    res = stylize_historical_lines_bgr(
+        raw_imgs,
+        source_kinds=source_kinds,
+        texts=texts,
+        renderer=renderer,
+        rng=rng,
+        mode=mode,
+        bbox_widths=bws,
+        bbox_heights=bhs,
+        lowres_prob=lowres_prob,
+    )
+    if res is None:
+        return None
+    out_bgr, meta = res
+    ok, enc = cv2.imencode(".jpg", out_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
+    if not ok:
+        return None
+    image_id = f"{split}_{run_id}_{idx:07d}"
+    tags = {r["source_tag"] for r in recs}
+    base_tag = recs[0]["source_tag"] if len(tags) == 1 else "historical_mixed"
+    stack_tag = f"_stack{len(recs)}" if len(recs) > 1 else ""
+    attr: dict[str, Any] = {
+        "image_id": image_id,
+        "source_kind": meta["source_kind"],
+        "source_id": recs[0].get("source_id", ""),
+        "license": recs[0].get("license", ""),
+        "attribution": recs[0].get("attribution", ""),
+    }
+    if len(recs) > 1:
+        attr["sources"] = [
+            {
+                "source_kind": r["source_kind"],
+                "source_id": r.get("source_id", ""),
+                "license": r.get("license", ""),
+                "attribution": r.get("attribution", ""),
+            }
+            for r in recs
+        ]
+    return {
+        "image": {"bytes": enc.tobytes(), "path": f"{image_id}.jpg"},
+        "image_id": image_id,
+        "transcription": meta["transcription"],
+        "language": "ja",
+        "vertical": True,
+        "source": f"{base_tag}{stack_tag}_{meta['mode']}",
+        "_attribution": attr,
+    }
+
+
 def _render_single_record(
     rec: dict,
     *,
@@ -1249,42 +1578,17 @@ def _render_single_record(
     lowres_prob: float,
     jpeg_quality: int,
 ) -> dict | None:
-    raw = _decode_image_bytes(rec.get("image_bytes"))
-    if raw is None:
-        return None
-    res = stylize_historical_line_bgr(
-        raw,
-        source_kind=rec["source_kind"],
-        text=rec["text"],
+    return _render_group_records(
+        [rec],
+        idx=idx,
+        split=split,
+        run_id=run_id,
         renderer=renderer,
         rng=rng,
         mode=mode,
-        bbox_width=rec.get("bbox_width"),
-        bbox_height=rec.get("bbox_height"),
         lowres_prob=lowres_prob,
+        jpeg_quality=jpeg_quality,
     )
-    if res is None:
-        return None
-    out_bgr, meta = res
-    ok, enc = cv2.imencode(".jpg", out_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
-    if not ok:
-        return None
-    image_id = f"{split}_{run_id}_{idx:07d}"
-    return {
-        "image": {"bytes": enc.tobytes(), "path": f"{image_id}.jpg"},
-        "image_id": image_id,
-        "transcription": clean_historical_text(rec["text"]),
-        "language": "ja",
-        "vertical": True,
-        "source": f"{rec['source_tag']}_{meta['mode']}",
-        "_attribution": {
-            "image_id": image_id,
-            "source_kind": rec["source_kind"],
-            "source_id": rec.get("source_id", ""),
-            "license": rec.get("license", ""),
-            "attribution": rec.get("attribution", ""),
-        },
-    }
 
 
 def run_historical_pipeline(
@@ -1303,6 +1607,9 @@ def run_historical_pipeline(
     seed: int = 0,
     jpeg_quality: int = 92,
     lowres_prob: float = 0.26,
+    stack_prob: float = 0.42,
+    max_stack_lines: int = 4,
+    same_page_prob: float = 0.65,
     kotomiya_dataset: str = DEFAULT_KOTOMIYA_DATASET,
     kotomiya_split: str = "train",
     kotomiya_licenses: Sequence[str] | None = DEFAULT_KOTOMIYA_LICENSES,
@@ -1377,6 +1684,10 @@ def run_historical_pipeline(
 
     rng = np.random.default_rng(int(seed))
     yb_idx = 0
+    s_prob = float(np.clip(stack_prob, 0.0, 1.0))
+    max_k = max(1, int(max_stack_lines))
+    same_p = float(np.clip(same_page_prob, 0.0, 1.0))
+    pending_pool: list[dict] = []
 
     def _next_record() -> dict | None:
         nonlocal yb_idx, kotomiya_iter
@@ -1396,6 +1707,53 @@ def run_historical_pipeline(
             return rec
         return None
 
+    def _sample_stack_size() -> int:
+        if max_k <= 1 or not _rng_bool(rng, s_prob):
+            return 1
+        choices = list(range(2, max_k + 1))
+        raw_w = [0.55 if k == 2 else (0.30 if k == 3 else 0.15) for k in choices]
+        probs = np.array(raw_w, dtype=np.float64)
+        probs /= probs.sum()
+        return int(_rng_choice(rng, choices, p=probs))
+
+    def _next_group() -> list[dict] | None:
+        if pending_pool:
+            first = pending_pool.pop(0)
+        else:
+            first = _next_record()
+        if first is None:
+            return None
+        target_k = _sample_stack_size()
+        if target_k <= 1:
+            return [first]
+        group = [first]
+        prefer_same_page = bool(first.get("page_id")) and _rng_bool(rng, same_p)
+        # Fill a tiny lookahead pool so matching page_id/source_kind lines pair organically.
+        while len(pending_pool) < 16:
+            cand = _next_record()
+            if cand is None:
+                break
+            pending_pool.append(cand)
+        while len(group) < target_k:
+            match_idx = -1
+            if prefer_same_page:
+                pid = first.get("page_id")
+                for i, c in enumerate(pending_pool):
+                    if c.get("page_id") == pid and c.get("source_kind") == first.get("source_kind"):
+                        match_idx = i
+                        break
+            if match_idx < 0:
+                for i, c in enumerate(pending_pool):
+                    if c.get("source_kind") == first.get("source_kind"):
+                        match_idx = i
+                        break
+            if match_idx < 0 and pending_pool:
+                match_idx = 0
+            if match_idx < 0:
+                break
+            group.append(pending_pool.pop(match_idx))
+        return group
+
     out_path.mkdir(parents=True, exist_ok=True)
     preview_bytes = None
     preview_filename = None
@@ -1403,12 +1761,12 @@ def run_historical_pipeline(
         prev_recs = []
         target_prev = max(2, preview_n)
         for i in range(target_prev * 4):
-            rec = _next_record()
-            if rec is None:
+            group = _next_group()
+            if not group:
                 break
             m = fixed_mode if fixed_mode is not None else HISTORICAL_MODES[len(prev_recs) % len(HISTORICAL_MODES)]
-            rendered = _render_single_record(
-                rec,
+            rendered = _render_group_records(
+                group,
                 idx=i,
                 split=split,
                 run_id=run_id,
@@ -1454,12 +1812,12 @@ def run_historical_pipeline(
             max_attempts = max(64, target_n * 5)
             attempts = 0
             while len(rows) < target_n and attempts < max_attempts:
-                rec = _next_record()
-                if rec is None:
+                group = _next_group()
+                if not group:
                     break
                 attempts += 1
-                rendered = _render_single_record(
-                    rec,
+                rendered = _render_group_records(
+                    group,
                     idx=global_idx,
                     split=split,
                     run_id=run_id,

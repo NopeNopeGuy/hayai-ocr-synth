@@ -22,7 +22,9 @@ from manga_ocr_dev.synthetic_data_generator.historical import (
     orient_historical_line,
     resize_historical_line,
     run_historical_pipeline,
+    stack_historical_alpha_columns,
     stylize_historical_line_bgr,
+    stylize_historical_lines_bgr,
 )
 
 
@@ -247,3 +249,92 @@ def test_run_historical_pipeline_writes_hf_parquet_and_preview(tmp_path: Path):
     assert all(x == "ja" for x in tbl["language"].to_pylist())
     assert all(x is True for x in tbl["vertical"].to_pylist())
     assert all(isinstance(x, str) and x for x in tbl["transcription"].to_pylist())
+
+
+def test_stack_historical_alpha_columns_is_rtl():
+    # Give each column a distinct constant alpha intensity so we prove exact RTL order.
+    col_right = np.full((100, 20), 0.30, dtype=np.float32)
+    col_mid = np.full((120, 20), 0.60, dtype=np.float32)
+    col_left = np.full((80, 20), 0.90, dtype=np.float32)
+    stacked = stack_historical_alpha_columns(
+        [col_right, col_mid, col_left],
+        rng=np.random.default_rng(0),
+        gap_ratio=0.25,
+        align_mode="top",
+        scale_jitter=False,
+    )
+    assert stacked.shape[1] == 70  # 20 + 5 + 20 + 5 + 20
+    assert 120 <= stacked.shape[0] <= 126
+    assert float(stacked[10:70, 0:20].mean()) == pytest.approx(0.90, abs=1e-4)
+    assert float(stacked[10:70, 25:45].mean()) == pytest.approx(0.60, abs=1e-4)
+    assert float(stacked[10:70, 50:70].mean()) == pytest.approx(0.30, abs=1e-4)
+    # Gap strips stay transparent.
+    assert float(stacked[:, 20:25].max()) == 0.0
+    assert float(stacked[:, 45:50].max()) == 0.0
+
+
+@pytest.mark.parametrize("mode", HISTORICAL_MODES)
+def test_stacked_historical_modes_render_bgr(mode: str):
+    c1 = cv2.rotate(_make_synthetic_vertical_scan(width=80, height=480, seed=1), cv2.ROTATE_90_COUNTERCLOCKWISE)
+    c2 = cv2.rotate(_make_synthetic_vertical_scan(width=80, height=360, seed=2), cv2.ROTATE_90_COUNTERCLOCKWISE)
+    c3 = _make_synthetic_vertical_scan(width=80, height=420, paper_bgr=(210, 210, 210), seed=3)
+    res = stylize_historical_lines_bgr(
+        [c1, c2, c3],
+        source_kinds=["kotomiya", "kotomiya", "ybeach"],
+        texts=["草木性譜地", "目録", "近江国"],
+        renderer=None,
+        rng=np.random.default_rng(99),
+        mode=mode,
+        lowres_prob=0.0,
+    )
+    assert res is not None
+    out, meta = res
+    assert out.ndim == 3 and out.shape[2] == 3 and out.dtype == np.uint8
+    assert meta["n_lines"] == 3
+    assert meta["transcription"] == "草木性譜地目録近江国"
+    assert meta["vertical"] is True
+    assert meta["source_kind"] == "mixed"
+
+
+def test_run_historical_pipeline_stacks_lines_and_records_sources(tmp_path: Path):
+    pq_path = tmp_path / "train-00000.parquet"
+    img_v = _make_synthetic_vertical_scan(width=80, height=420)
+    png_ccw = _encode_png(cv2.rotate(img_v, cv2.ROTATE_90_COUNTERCLOCKWISE))
+    table = pa.table(
+        {
+            "line_id": [f"k{i}" for i in range(12)],
+            "page_id": ["p1"] * 6 + ["p2"] * 6,
+            "image": [{"bytes": png_ccw, "path": f"{i}.png"} for i in range(12)],
+            "text": [f"行{i}" for i in range(12)],
+            "license": ["PDM-1.0"] * 12,
+            "bbox_in_page_width": pa.array([80] * 12, type=pa.int32()),
+            "bbox_in_page_height": pa.array([420] * 12, type=pa.int32()),
+            "title": ["TestBook"] * 12,
+        }
+    )
+    pq.write_table(table, pq_path)
+
+    out_dir = tmp_path / "out_stack"
+    res = run_historical_pipeline(
+        cache_dir=tmp_path / "cache",
+        out_path=out_dir,
+        hf_dataset="dummy/repo",
+        hf_token=None,
+        run_id="stackrun",
+        n_images=4,
+        rows_per_shard=4,
+        seed=7,
+        ybeach_ratio=0.0,
+        stack_prob=1.0,
+        max_stack_lines=3,
+        local_kotomiya_parquets=[pq_path],
+        push_to_hub=False,
+        update_card=False,
+        skip_preview=True,
+    )
+    assert res["total_rows"] == 4
+    tbl = pq.read_table(next((out_dir / "data").glob("japanese_historical-append-stackrun-*.parquet")))
+    assert all("_stack" in s for s in tbl["source"].to_pylist())
+    attr_rows = [json.loads(ln) for ln in Path(res["attribution_manifest"]).read_text(encoding="utf-8").splitlines()]
+    assert len(attr_rows) == 4
+    assert all(len(r.get("sources", [])) >= 2 for r in attr_rows)
