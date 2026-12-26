@@ -184,10 +184,10 @@ def _resolve_real_kana_bank(
     kuzu_cache.mkdir(parents=True, exist_ok=True)
 
     try:
-        print(f"Fetching/verifying Kuzushiji-49 (+ kanji={fetch_kuzushiji_kanji}) in {kuzu_cache}...")
+        print(f"Fetching/verifying Kuzushiji-49 (+ kanji={fetch_kuzushiji_kanji}) in {kuzu_cache}...", flush=True)
         ensure_kuzushiji_datasets(kuzu_cache, include_test=True, include_kanji=fetch_kuzushiji_kanji)
     except Exception as exc:  # noqa: BLE001
-        print(f"WARNING: Kuzushiji dataset fetch failed ({exc}); continuing with fonts only.")
+        print(f"WARNING: Kuzushiji dataset fetch failed ({exc}); continuing with fonts only.", flush=True)
         return None
 
     use_charshape = bool(fetch_charshape)
@@ -206,10 +206,10 @@ def _resolve_real_kana_bank(
                 pass
     if use_charshape:
         try:
-            print("Fetching/verifying CODH char-shape full dataset (katakana + hentaigana)...")
+            print("Fetching/verifying CODH char-shape full dataset (katakana + hentaigana)...", flush=True)
             ensure_charshape(kuzu_cache)
         except Exception as exc:  # noqa: BLE001
-            print(f"WARNING: char-shape download failed ({exc}); building bank without char-shape.")
+            print(f"WARNING: char-shape download failed ({exc}); building bank without char-shape.", flush=True)
             use_charshape = False
 
     etl_url = etl9g_zip_url.strip() or os.environ.get("ETL9G_ZIP_URL", "").strip()
@@ -238,7 +238,8 @@ def _resolve_real_kana_bank(
     print(
         f"Building real-kana bank at {bank_dest} "
         f"(per_label={kuzushiji_per_label}, kanji={fetch_kuzushiji_kanji}, "
-        f"charshape={use_charshape}, etl9g={use_etl9g})..."
+        f"charshape={use_charshape}, etl9g={use_etl9g})...",
+        flush=True,
     )
     marker = build_kuzushiji_bank(
         kuzu_cache,
@@ -300,7 +301,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--fetch-charshape",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
     )
     parser.add_argument("--etl9g-zip-url", default="", help="Optional ETL9G archive URL (or ETL9G_ZIP_URL env)")
     parser.add_argument("--stream-bg-images", type=int, default=200)

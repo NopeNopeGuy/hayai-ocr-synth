@@ -123,7 +123,37 @@ def _download(url: str, dest: Path, *, retries: int = 3, timeout: float = 300.0)
             log.info("downloading %s -> %s (attempt %d/%d)", url, dest, attempt, retries)
             request = urllib.request.Request(url, headers={"User-Agent": "manga-ocr-better-synth"})
             with urllib.request.urlopen(request, timeout=timeout) as response, open(part, "wb") as fh:
-                shutil.copyfileobj(response, fh, length=1 << 20)
+                total = int(response.headers.get("Content-Length") or 0)
+                downloaded = 0
+                t_start = time.monotonic()
+                t_last = t_start
+                print(
+                    f"[download] {dest.name}: starting ({total / 1e6:.1f} MB)" if total else f"[download] {dest.name}: starting",
+                    flush=True,
+                )
+                while True:
+                    chunk = response.read(1 << 20)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    downloaded += len(chunk)
+                    now = time.monotonic()
+                    if now - t_last >= 10.0:
+                        rate = downloaded / max(now - t_start, 1e-3) / 1e6
+                        if total:
+                            pct = 100.0 * downloaded / total
+                            print(
+                                f"[download] {dest.name}: {downloaded / 1e6:.1f} / {total / 1e6:.1f} MB ({pct:.1f}%, {rate:.2f} MB/s)",
+                                flush=True,
+                            )
+                        else:
+                            print(f"[download] {dest.name}: {downloaded / 1e6:.1f} MB ({rate:.2f} MB/s)", flush=True)
+                        t_last = now
+                elapsed = max(time.monotonic() - t_start, 1e-3)
+                print(
+                    f"[download] {dest.name}: done ({downloaded / 1e6:.1f} MB in {elapsed:.1f}s, {downloaded / elapsed / 1e6:.2f} MB/s)",
+                    flush=True,
+                )
             os.replace(part, dest)
             return dest
         except Exception as exc:  # noqa: BLE001 - retry any transient failure

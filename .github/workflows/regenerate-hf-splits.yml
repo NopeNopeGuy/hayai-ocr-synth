@@ -72,9 +72,9 @@ on:
         default: true
         type: boolean
       fetch_charshape:
-        description: "Fetch CODH char-shape full dataset (katakana + hentaigana, ~7.3 GB; skipped if disk < 9 GiB)"
+        description: "Fetch CODH char-shape full dataset (katakana + hentaigana, ~7.7 GB slow download; enable only when needed)"
         required: false
-        default: true
+        default: false
         type: boolean
       etl9g_zip_url:
         description: "Optional ETL9G archive URL (falls back to ETL9G_ZIP_URL secret/env when empty)"
@@ -202,6 +202,7 @@ jobs:
 
       - name: Regenerate split directly on runner
         env:
+          PYTHONUNBUFFERED: "1"
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           ETL9G_ZIP_URL: ${{ inputs.etl9g_zip_url || secrets.ETL9G_ZIP_URL }}
           DRY_RUN: ${{ inputs.dry_run || false }}
