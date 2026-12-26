@@ -319,9 +319,17 @@ def main(argv: list[str] | None = None) -> int:
         default=True,
         help="Delete each Kotomiya07 parquet shard after reading to keep disk usage low",
     )
-    parser.add_argument("--ybeach-dataset", default="ybeach/hi-ocr-dataset")
-    parser.add_argument("--ybeach-ratio", type=float, default=0.15)
-    parser.add_argument("--ybeach-min-correlation", type=float, default=0.80)
+    parser.add_argument(
+        "--use-text-tagged",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use Kotomiya07 text_tagged column with strict ruby-only filtering",
+    )
+    parser.add_argument(
+        "--require-ruby",
+        action="store_true",
+        help="Keep only Kotomiya07 lines that contain valid <ruby> furigana",
+    )
     parser.add_argument("--stack-prob", type=float, default=0.42)
     parser.add_argument("--max-stack-lines", type=int, default=4)
     parser.add_argument("--cache-dir", default=".ci_synth_cache")
@@ -404,11 +412,10 @@ def main(argv: list[str] | None = None) -> int:
             kotomiya_dataset=args.kotomiya_dataset,
             kotomiya_split=args.kotomiya_split,
             kotomiya_licenses=allowed_lics,
+            use_text_tagged=bool(args.use_text_tagged),
+            require_ruby=bool(args.require_ruby),
             max_kotomiya_shards=(args.max_kotomiya_shards if args.max_kotomiya_shards > 0 else None),
             delete_kotomiya_shards=bool(args.delete_kotomiya_shards),
-            ybeach_dataset=args.ybeach_dataset,
-            ybeach_ratio=float(args.ybeach_ratio),
-            ybeach_min_correlation=float(args.ybeach_min_correlation),
             stack_prob=float(args.stack_prob),
             max_stack_lines=int(args.max_stack_lines),
             override_previous=override_previous,

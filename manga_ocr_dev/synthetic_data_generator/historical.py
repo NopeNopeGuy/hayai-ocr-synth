@@ -1,18 +1,24 @@
-"""Historical Japanese manuscript & premodern book manga-style OCR split generator.
+"""Historical Japanese premodern book manga-style OCR split generator.
 
-Combines real vertical Japanese line images and human transcriptions from:
+Uses real vertical Japanese line images and human transcriptions from
+``Kotomiya07/premodern-japanese-books-line-ocr`` (woodblock-printed and
+handwritten premodern Japanese books; rotated 90° CCW in source parquet,
+restored to upright vertical top-to-bottom order here).
 
-1. ``Kotomiya07/premodern-japanese-books-line-ocr`` (woodblock-printed and
-   handwritten premodern Japanese books; rotated 90° CCW in source parquet,
-   restored to upright vertical top-to-bottom order here).
-2. ``ybeach/hi-ocr-dataset`` (``line`` configuration — vertical medieval
-   handwritten kuzushiji line crops, CC BY 4.0 equivalent).
+By default, transcriptions are read from the ``text_tagged`` column so real
+handwritten/woodblock furigana are preserved in exact
+``<ruby>base<rt>reading</rt></ruby>`` markup matching this repository's
+``japanese_furigana`` and ``realistic`` splits.  Lines carrying non-ruby
+editorial/kanbun/annotation markup (``<KAERI>``, ``<WARI>``, ``<rt2>``,
+``《…》``, ``【…】``, ``□■〓``, ``#N``, ``＿``, left-right ruby, malformed
+tags, non-kana readings, or parenthetical editorial notes) are filtered out.
 
 Rather than pasting raw brown washi-paper scans onto a canvas, each line is
 illumination-flattened and separated into a soft, anti-aliased **BGRA brush-ink
 layer** that preserves delicate calligraphic strokes and dry-brush (*kasure*)
 texture while stripping paper aging, stains, and fibers.  That BGRA layer is
-then composited using the repository's own manga rendering primitives:
+then composited (single-line or stacked right-to-left across 2–4 columns)
+using the repository's own manga rendering primitives:
 
 - ``hist_bubble_v``: vertical speech bubbles (``round``, ``thought``,
   ``whisper``, ``tremble``, ``shout``) over real manga art / screentone.
@@ -33,8 +39,9 @@ then composited using the repository's own manga rendering primitives:
   moiré, fold crease, scanner dust, photocopy crush, motion blur).
 
 Ground-truth invariants:
-- ``transcription`` is strictly the source dataset's verbatim line text
-  (leading/trailing whitespace and control chars stripped; never truncated).
+- ``transcription`` is strictly the validated source line text (with
+  ``<ruby>base<rt>reading</rt></ruby>`` when ``use_text_tagged=True``; never
+  truncated; stacked columns concatenated right-to-left).
 - ``vertical`` is always ``True`` matching the upright top-to-bottom images.
 - Non-glyph decor (bubbles, halos, glows, speedlines, screentones, borders,
   gutters, rules, stains) is never included in ``transcription``.
@@ -46,7 +53,6 @@ import json
 import math
 import random
 import re
-import tarfile
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -88,7 +94,6 @@ from manga_ocr_dev.synthetic_data_generator.renderer import (
 )
 
 DEFAULT_KOTOMIYA_DATASET = "Kotomiya07/premodern-japanese-books-line-ocr"
-DEFAULT_YBEACH_DATASET = "ybeach/hi-ocr-dataset"
 DEFAULT_KOTOMIYA_LICENSES: tuple[str, ...] = ("PDM-1.0", "CC-BY-4.0")
 
 HISTORICAL_MODES: tuple[str, ...] = (
@@ -195,6 +200,33 @@ def _rng_choice(rng, seq, p=None):
     return seq[_rng_int(rng, 0, len(seq))]
 
 
+_FORBIDDEN_TAGGED_SUBSTRINGS: tuple[str, ...] = (
+    "<KAERI",
+    "</KAERI",
+    "<WARI",
+    "</WARI",
+    "<WARI_SEP",
+    "<rt2",
+    "<OKURI",
+    "<TATE",
+    "<BLOCK",
+    "《",
+    "》",
+    "【",
+    "】",
+    "□",
+    "■",
+    "〓",
+    "＿",
+)
+_HASH_ANNOTATION_RE = re.compile(r"#\d+")
+_LEFT_RIGHT_RUBY_RE = re.compile(r"（[^）]*｜[^）]*）")
+_RUBY_SPAN_RE = re.compile(r"<ruby>([^<>]+)<rt>([^<>]+)</rt></ruby>")
+_VALID_RT_RE = re.compile(r"^[\u3041-\u309f\u30a1-\u30ff\u30fc\u309d\u309e\u30fd\u30fe\u3031-\u3035]+$")
+_VOICING_ONLY_RE = re.compile(r"^[\u3099-\u309c\u30fc]+$")
+_WS_COLLAPSE_RE = re.compile(r"[ \t\u3000\u00a0\u2028]+")
+
+
 def clean_historical_text(text: Any) -> str:
     """Strip leading/trailing whitespace and control chars without truncating content."""
     if text is None:
@@ -202,6 +234,71 @@ def clean_historical_text(text: Any) -> str:
     cleaned = _CONTROL_EDGE_RE.sub("", str(text))
     cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", cleaned)
     return cleaned.strip()
+
+
+def parse_kotomiya_text_tagged(
+    text_tagged: Any,
+    plain_text: Any = None,
+) -> tuple[str, bool] | None:
+    """Validate and normalize Kotomiya07 ``text_tagged`` keeping only clean ``<ruby>`` tags.
+
+    Rejects lines containing non-ruby editorial/kanbun/annotation syntax:
+    ``<KAERI>``, ``<WARI>``, ``<WARI_SEP>``, ``<rt2>``, ``《…》``, ``【…】``,
+    illegible placeholders (``□``, ``■``, ``〓``), ``#N`` hash markers, ``＿``
+    unknown kaeriten, left-right ruby ``（…｜…）``, malformed/nested tags,
+    non-kana or voicing-only ``<rt>`` readings, and parenthetical editorial
+    notes omitted from ``plain_text``.
+
+    Returns ``(normalized_text, has_ruby)`` or ``None`` if the line should be
+    filtered out.
+    """
+    raw = clean_historical_text(text_tagged)
+    if not raw:
+        return None
+
+    for bad in _FORBIDDEN_TAGGED_SUBSTRINGS:
+        if bad in raw:
+            return None
+    if _HASH_ANNOTATION_RE.search(raw) or _LEFT_RIGHT_RUBY_RE.search(raw):
+        return None
+
+    # Validate every <ruby>base<rt>reading</rt></ruby> span strictly.
+    has_ruby = False
+    plain_parts: list[str] = []
+    pos = 0
+    for m in _RUBY_SPAN_RE.finditer(raw):
+        between = raw[pos : m.start()]
+        if "<" in between or ">" in between:
+            return None
+        plain_parts.append(between)
+        base = _WS_COLLAPSE_RE.sub("", m.group(1))
+        rt = _WS_COLLAPSE_RE.sub("", m.group(2))
+        if not base or not rt:
+            return None
+        if not _VALID_RT_RE.fullmatch(rt) or _VOICING_ONLY_RE.fullmatch(rt):
+            return None
+        plain_parts.append(base)
+        has_ruby = True
+        pos = m.end()
+
+    tail = raw[pos:]
+    if "<" in tail or ">" in tail:
+        return None
+    plain_parts.append(tail)
+
+    normalized = _WS_COLLAPSE_RE.sub("", raw)
+    if not normalized:
+        return None
+
+    # Cross-check derived plain text against the dataset's `text` column to reject
+    # editorial parentheticals like （さても） or misaligned tags cleanly.
+    if plain_text is not None:
+        expected = _WS_COLLAPSE_RE.sub("", clean_historical_text(plain_text))
+        derived = _WS_COLLAPSE_RE.sub("", "".join(plain_parts))
+        if expected and derived != expected:
+            return None
+
+    return normalized, has_ruby
 
 
 def _to_bgr(img: np.ndarray) -> np.ndarray:
@@ -231,8 +328,7 @@ def orient_historical_line(
 
     ``Kotomiya07/premodern-japanese-books-line-ocr`` v2+ stores vertical columns
     rotated 90° counterclockwise (top of the column on the left), so rotating
-    90° clockwise restores vertical top-to-bottom order. ``ybeach/hi-ocr-dataset``
-    ``line`` crops are already upright vertical columns.
+    90° clockwise restores vertical top-to-bottom order.
     """
     if img is None or img.size == 0:
         return None
@@ -917,13 +1013,19 @@ def stylize_historical_lines_bgr(
         chosen_mode = mode
 
     # Keep stacked multi-column blocks harmoniously sized like real manga bubbles/boxes.
+    # Give ruby-bearing columns extra width so thin brush furigana strokes remain crisp.
+    has_ruby = any("<ruby>" in t for t in cleaned_texts)
     if n_lines > 1:
-        if chosen_mode == "hist_sfx_style":
+        if has_ruby:
+            target_w = _rng_int(rng, 58, 98)
+        elif chosen_mode == "hist_sfx_style":
             target_w = _rng_int(rng, 44, 86)
         elif chosen_mode == "hist_bubble_v":
             target_w = _rng_int(rng, 34, 68)
         else:
             target_w = _rng_int(rng, 36, 74)
+    elif has_ruby:
+        target_w = _rng_int(rng, 68, 128)
     elif chosen_mode == "hist_sfx_style":
         target_w = _rng_int(rng, 52, 118)
     elif chosen_mode == "hist_bubble_v":
@@ -935,7 +1037,7 @@ def stylize_historical_lines_bgr(
     else:
         target_w = _rng_int(rng, 38, 96)
 
-    max_h = 1150 if n_lines > 1 else 1400
+    max_h = 1600 if has_ruby else (1150 if n_lines > 1 else 1400)
     line_imgs = [
         resize_historical_line(im, target_width=target_w, max_height=max_h, min_width=24)
         for im in oriented_imgs
@@ -1174,11 +1276,12 @@ def stylize_historical_lines_bgr(
         applied.update(warp_applied)
 
     if allow_postprocess:
+        eff_lowres_prob = min(float(lowres_prob), 0.14) if has_ruby else float(lowres_prob)
         out = apply_realistic_postprocess_bgr(
             out,
             rng,
             force_lowres=False,
-            lowres_prob=float(lowres_prob),
+            lowres_prob=eff_lowres_prob,
             allow_border_sliver=_rng_bool(rng, 0.50),
             allow_chroma_fringe=_rng_bool(rng, 0.35),
             webp_prob=0.18,
@@ -1192,6 +1295,7 @@ def stylize_historical_lines_bgr(
         "mode": chosen_mode,
         "vertical": True,
         "n_lines": n_lines,
+        "has_ruby": has_ruby,
         "transcription": "".join(cleaned_texts),
         "applied_effects": applied,
         "source_kinds": list(source_kinds),
@@ -1228,7 +1332,7 @@ def stylize_historical_line_bgr(
 
 
 # -----------------------------------------------------------------------------
-# Dataset loaders (Kotomiya07 parquet shards + ybeach WebDataset line tars)
+# Kotomiya07 parquet shard loader
 # -----------------------------------------------------------------------------
 def _decode_image_bytes(raw: bytes | None) -> np.ndarray | None:
     if not raw:
@@ -1244,104 +1348,14 @@ def _decode_image_bytes(raw: bytes | None) -> np.ndarray | None:
     return img
 
 
-def load_ybeach_line_records(
-    cache_dir: Path,
-    *,
-    hf_dataset: str = DEFAULT_YBEACH_DATASET,
-    hf_token: str | None = None,
-    min_correlation: float = 0.80,
-    min_text_len: int = 1,
-    max_text_len: int = 120,
-    seed: int = 0,
-    tar_paths: Sequence[Path] | None = None,
-) -> list[dict]:
-    """Load vertical line records from ``ybeach/hi-ocr-dataset`` (``line`` config)."""
-    if tar_paths is None:
-        from huggingface_hub import HfApi, hf_hub_download
-
-        yb_dir = cache_dir / "ybeach_line"
-        yb_dir.mkdir(parents=True, exist_ok=True)
-        api = HfApi(token=hf_token)
-        files = sorted(f for f in api.list_repo_files(hf_dataset, repo_type="dataset") if f.startswith("line/") and f.endswith(".tar"))
-        if not files:
-            raise RuntimeError(f"No line/*.tar files found in {hf_dataset}")
-        resolved: list[Path] = []
-        for rel in files:
-            print(f"Fetching {hf_dataset}:{rel}...", flush=True)
-            local = hf_hub_download(
-                repo_id=hf_dataset,
-                repo_type="dataset",
-                filename=rel,
-                token=hf_token,
-                local_dir=str(yb_dir),
-            )
-            resolved.append(Path(local))
-        tar_paths = resolved
-
-    records: list[dict] = []
-    for tar_path in tar_paths:
-        paired: dict[str, dict[str, bytes]] = {}
-        with tarfile.open(tar_path, mode="r:*") as tf:
-            for member in tf:
-                if not member.isfile():
-                    continue
-                if "." not in member.name:
-                    continue
-                stem, ext = member.name.rsplit(".", 1)
-                ext = ext.lower()
-                if ext not in ("png", "jpg", "jpeg", "json"):
-                    continue
-                fobj = tf.extractfile(member)
-                if fobj is None:
-                    continue
-                paired.setdefault(stem, {})[ext] = fobj.read()
-
-        for stem, parts in paired.items():
-            img_bytes = parts.get("png") or parts.get("jpg") or parts.get("jpeg")
-            meta_bytes = parts.get("json")
-            if not img_bytes or not meta_bytes:
-                continue
-            try:
-                meta = json.loads(meta_bytes.decode("utf-8"))
-            except Exception:  # noqa: BLE001, S112
-                continue
-            text = clean_historical_text(meta.get("text"))
-            if not text or not (min_text_len <= len(text) <= max_text_len):
-                continue
-            mc = meta.get("min_correlation")
-            if mc is not None:
-                try:
-                    if float(mc) < float(min_correlation):
-                        continue
-                except (TypeError, ValueError):
-                    pass
-            records.append(
-                {
-                    "image_bytes": img_bytes,
-                    "text": text,
-                    "source_kind": "ybeach",
-                    "source_tag": "historical_ybeach_line",
-                    "source_id": str(meta.get("source_id") or stem),
-                    "page_id": str(meta.get("source_id") or ""),
-                    "license": str(meta.get("image_terms") or "CC BY 4.0 equivalent"),
-                    "attribution": str(meta.get("attribution") or ""),
-                    "bbox_width": None,
-                    "bbox_height": None,
-                }
-            )
-
-    py_rng = random.Random(int(seed) + 17)
-    py_rng.shuffle(records)
-    print(f"Loaded {len(records):,} valid ybeach vertical line records (min_corr>={min_correlation}).", flush=True)
-    return records
-
-
 def _iter_kotomiya_parquet_rows(
     parquet_path: Path,
     *,
     allowed_licenses: set[str] | None,
-    min_text_len: int,
-    max_text_len: int,
+    use_text_tagged: bool = True,
+    require_ruby: bool = False,
+    min_text_len: int = 1,
+    max_text_len: int = 120,
     shuffle_rng: random.Random,
 ) -> Iterator[dict]:
     import pyarrow.parquet as pq
@@ -1353,6 +1367,7 @@ def _iter_kotomiya_parquet_rows(
         for c in (
             "image",
             "text",
+            "text_tagged",
             "line_id",
             "license",
             "bbox_in_page_width",
@@ -1364,6 +1379,7 @@ def _iter_kotomiya_parquet_rows(
     ]
     if "image" not in wanted or "text" not in wanted:
         raise KeyError(f"{parquet_path} missing image/text columns; found {sorted(available)}")
+    has_tagged_col = "text_tagged" in wanted
 
     row_group_indices = list(range(pf.num_row_groups))
     shuffle_rng.shuffle(row_group_indices)
@@ -1377,8 +1393,18 @@ def _iter_kotomiya_parquet_rows(
             lic = str(cols["license"][i] or "").strip() if "license" in cols else ""
             if allowed_licenses is not None and lic not in allowed_licenses:
                 continue
-            text = clean_historical_text(cols["text"][i])
-            if not text or not (min_text_len <= len(text) <= max_text_len):
+            plain_raw = clean_historical_text(cols["text"][i])
+            if not plain_raw or not (min_text_len <= len(plain_raw) <= max_text_len):
+                continue
+            has_ruby = False
+            if use_text_tagged and has_tagged_col:
+                parsed = parse_kotomiya_text_tagged(cols["text_tagged"][i], plain_text=plain_raw)
+                if parsed is None:
+                    continue
+                text, has_ruby = parsed
+            else:
+                text = plain_raw
+            if require_ruby and not has_ruby:
                 continue
             bw = int(cols["bbox_in_page_width"][i]) if "bbox_in_page_width" in cols and cols["bbox_in_page_width"][i] is not None else None
             bh = int(cols["bbox_in_page_height"][i]) if "bbox_in_page_height" in cols and cols["bbox_in_page_height"][i] is not None else None
@@ -1399,6 +1425,7 @@ def _iter_kotomiya_parquet_rows(
             yield {
                 "image_bytes": img_bytes,
                 "text": text,
+                "has_ruby": has_ruby,
                 "source_kind": "kotomiya",
                 "source_tag": f"historical_kotomiya_{lic_slug}",
                 "source_id": str(cols["line_id"][i]) if "line_id" in cols else f"{parquet_path.stem}_{rg_idx}_{i}",
@@ -1417,6 +1444,8 @@ def iter_kotomiya_lines(
     hf_split: str = "train",
     hf_token: str | None = None,
     allowed_licenses: Sequence[str] | None = DEFAULT_KOTOMIYA_LICENSES,
+    use_text_tagged: bool = True,
+    require_ruby: bool = False,
     max_shards: int | None = None,
     delete_after_read: bool = False,
     min_text_len: int = 1,
@@ -1437,6 +1466,8 @@ def iter_kotomiya_lines(
             yield from _iter_kotomiya_parquet_rows(
                 pq_path,
                 allowed_licenses=allowed_set,
+                use_text_tagged=use_text_tagged,
+                require_ruby=require_ruby,
                 min_text_len=min_text_len,
                 max_text_len=max_text_len,
                 shuffle_rng=py_rng,
@@ -1458,7 +1489,8 @@ def iter_kotomiya_lines(
 
     print(
         f"Streaming Kotomiya07 split={hf_split!r}: {len(shards)} parquet shard(s) "
-        f"(licenses={sorted(allowed_set) if allowed_set else 'ALL'})...",
+        f"(licenses={sorted(allowed_set) if allowed_set else 'ALL'}, "
+        f"text_tagged={use_text_tagged}, require_ruby={require_ruby})...",
         flush=True,
     )
     for rel in shards:
@@ -1476,6 +1508,8 @@ def iter_kotomiya_lines(
             yield from _iter_kotomiya_parquet_rows(
                 local,
                 allowed_licenses=allowed_set,
+                use_text_tagged=use_text_tagged,
+                require_ruby=require_ruby,
                 min_text_len=min_text_len,
                 max_text_len=max_text_len,
                 shuffle_rng=py_rng,
@@ -1536,11 +1570,13 @@ def _render_group_records(
         return None
     image_id = f"{split}_{run_id}_{idx:07d}"
     tags = {r["source_tag"] for r in recs}
-    base_tag = recs[0]["source_tag"] if len(tags) == 1 else "historical_mixed"
+    base_tag = recs[0]["source_tag"] if len(tags) == 1 else "historical_kotomiya_mixed"
+    ruby_tag = "_ruby" if meta.get("has_ruby") else ""
     stack_tag = f"_stack{len(recs)}" if len(recs) > 1 else ""
     attr: dict[str, Any] = {
         "image_id": image_id,
         "source_kind": meta["source_kind"],
+        "has_ruby": bool(meta.get("has_ruby", False)),
         "source_id": recs[0].get("source_id", ""),
         "license": recs[0].get("license", ""),
         "attribution": recs[0].get("attribution", ""),
@@ -1561,7 +1597,7 @@ def _render_group_records(
         "transcription": meta["transcription"],
         "language": "ja",
         "vertical": True,
-        "source": f"{base_tag}{stack_tag}_{meta['mode']}",
+        "source": f"{base_tag}{ruby_tag}{stack_tag}_{meta['mode']}",
         "_attribution": attr,
     }
 
@@ -1613,13 +1649,11 @@ def run_historical_pipeline(
     kotomiya_dataset: str = DEFAULT_KOTOMIYA_DATASET,
     kotomiya_split: str = "train",
     kotomiya_licenses: Sequence[str] | None = DEFAULT_KOTOMIYA_LICENSES,
+    use_text_tagged: bool = True,
+    require_ruby: bool = False,
     max_kotomiya_shards: int | None = None,
     delete_kotomiya_shards: bool = False,
-    ybeach_dataset: str = DEFAULT_YBEACH_DATASET,
-    ybeach_ratio: float = 0.15,
-    ybeach_min_correlation: float = 0.80,
     local_kotomiya_parquets: Sequence[Path] | None = None,
-    local_ybeach_tars: Sequence[Path] | None = None,
     override_previous: bool = True,
     override_scope: str = "split",
     delete_patterns: list[str] | tuple[str, ...] | str | None = None,
@@ -1651,61 +1685,35 @@ def run_historical_pipeline(
             renderer = Renderer(background_df=bg_df, real_kana=False)
             print(f"Loaded {len(bg_df):,} manga background crops for historical compositing.", flush=True)
 
-    ratio = float(np.clip(ybeach_ratio, 0.0, 1.0))
-    ybeach_records: list[dict] = []
-    if ratio > 0.0 or (local_kotomiya_parquets is not None and len(local_kotomiya_parquets) == 0):
-        try:
-            ybeach_records = load_ybeach_line_records(
-                cache_dir,
-                hf_dataset=ybeach_dataset,
-                hf_token=hf_token,
-                min_correlation=ybeach_min_correlation,
-                seed=seed,
-                tar_paths=local_ybeach_tars,
-            )
-        except Exception as exc:
-            if ratio >= 1.0:
-                raise
-            print(f"WARNING: ybeach load failed ({exc}); continuing with Kotomiya07 only.", flush=True)
-
-    kotomiya_iter: Iterator[dict] | None = None
-    if ratio < 1.0 or not ybeach_records:
-        kotomiya_iter = iter_kotomiya_lines(
-            cache_dir,
-            hf_dataset=kotomiya_dataset,
-            hf_split=kotomiya_split,
-            hf_token=hf_token,
-            allowed_licenses=kotomiya_licenses,
-            max_shards=max_kotomiya_shards,
-            delete_after_read=delete_kotomiya_shards,
-            seed=seed,
-            local_parquet_files=local_kotomiya_parquets,
-        )
+    kotomiya_iter: Iterator[dict] | None = iter_kotomiya_lines(
+        cache_dir,
+        hf_dataset=kotomiya_dataset,
+        hf_split=kotomiya_split,
+        hf_token=hf_token,
+        allowed_licenses=kotomiya_licenses,
+        use_text_tagged=use_text_tagged,
+        require_ruby=require_ruby,
+        max_shards=max_kotomiya_shards,
+        delete_after_read=delete_kotomiya_shards,
+        seed=seed,
+        local_parquet_files=local_kotomiya_parquets,
+    )
 
     rng = np.random.default_rng(int(seed))
-    yb_idx = 0
     s_prob = float(np.clip(stack_prob, 0.0, 1.0))
     max_k = max(1, int(max_stack_lines))
     same_p = float(np.clip(same_page_prob, 0.0, 1.0))
     pending_pool: list[dict] = []
 
     def _next_record() -> dict | None:
-        nonlocal yb_idx, kotomiya_iter
-        pick_yb = bool(ybeach_records) and (kotomiya_iter is None or _rng_bool(rng, ratio))
-        if pick_yb:
-            rec = ybeach_records[yb_idx % len(ybeach_records)]
-            yb_idx += 1
-            return rec
-        if kotomiya_iter is not None:
-            try:
-                return next(kotomiya_iter)
-            except StopIteration:
-                kotomiya_iter = None
-        if ybeach_records:
-            rec = ybeach_records[yb_idx % len(ybeach_records)]
-            yb_idx += 1
-            return rec
-        return None
+        nonlocal kotomiya_iter
+        if kotomiya_iter is None:
+            return None
+        try:
+            return next(kotomiya_iter)
+        except StopIteration:
+            kotomiya_iter = None
+            return None
 
     def _sample_stack_size() -> int:
         if max_k <= 1 or not _rng_bool(rng, s_prob):
